@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26201A"/>
+      <stop offset="1" stop-color="#0E0D0C"/>
+    </linearGradient>
+    <linearGradient id="brass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F2C584"/>
+      <stop offset="1" stop-color="#C98A3E"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.6">
+      <stop offset="0" stop-color="#D9A55B" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#D9A55B" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#glow)"/>
+  <g fill="none" stroke="#EEE6DA" stroke-opacity="0.16" stroke-width="5">
+    <circle cx="256" cy="256" r="168"/>
+    <circle cx="256" cy="256" r="146"/>
+    <circle cx="256" cy="256" r="124"/>
+    <circle cx="256" cy="256" r="102"/>
+  </g>
+  <path d="M 256 88 A 168 168 0 0 1 424 256" fill="none" stroke="url(#brass)" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="256" cy="256" r="64" fill="url(#brass)"/>
+  <circle cx="256" cy="256" r="12" fill="#0E0D0C"/>
+  <circle cx="392" cy="390" r="20" fill="url(#brass)"/>
+</svg>

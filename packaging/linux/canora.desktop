@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=Canora
+GenericName=Music Player
+Comment=Play local music and music from Navidrome, Subsonic and Jellyfin servers
+Exec=canora
+Icon=canora
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;player;audio;navidrome;subsonic;jellyfin;flac;mp3;
+StartupWMClass=canora
+Actions=PlayPause;Next;Previous;
+
+[Desktop Action PlayPause]
+Name=Play/Pause
+Exec=canora --toggle
+
+[Desktop Action Next]
+Name=Next track
+Exec=canora --next
+
+[Desktop Action Previous]
+Name=Previous track
+Exec=canora --previous

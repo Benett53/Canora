@@ -1,0 +1,35 @@
+[package]
+name = "canora"
+version = "0.1.0"
+edition = "2024"
+description = "Music player for Linux: local files, Navidrome/Subsonic and Jellyfin"
+license = "MIT"
+repository = "https://github.com/Benett53/Canora"
+
+[dependencies]
+eframe = { version = "0.36.2", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+egui = "0.36.2"
+egui-wgpu = "0.36"
+getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+keyring = "4"
+lofty = "0.25"
+md-5 = "0.11"
+minisign-verify = "0.3.0"
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Decoding in debug builds is too slow to play without dropouts.
+[profile.dev.package."*"]
+opt-level = 2

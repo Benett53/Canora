@@ -1,0 +1,252 @@
+//! Icons drawn as vector shapes: crisp at any scale, no image files, no icon
+//! font. Coordinates are in a unit square mapped onto the target rect.
+
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Pause,
+    Previous,
+    Next,
+    Shuffle,
+    Repeat,
+    RepeatOne,
+    Queue,
+    Volume,
+    Muted,
+    Search,
+    Settings,
+    Albums,
+    Artists,
+    Disc,
+    Folder,
+    Server,
+    Plus,
+    Close,
+    Back,
+    Bars,
+    Refresh,
+}
+
+struct Canvas<'a> {
+    painter: &'a Painter,
+    rect: Rect,
+    color: Color32,
+}
+
+impl Canvas<'_> {
+    fn p(&self, x: f32, y: f32) -> Pos2 {
+        pos2(
+            self.rect.left() + x * self.rect.width(),
+            self.rect.top() + y * self.rect.height(),
+        )
+    }
+    fn len(&self, v: f32) -> f32 {
+        v * self.rect.width()
+    }
+    fn stroke(&self, width: f32) -> Stroke {
+        Stroke::new(self.len(width).max(1.2), self.color)
+    }
+    fn line(&self, points: &[(f32, f32)], width: f32) {
+        let pts: Vec<Pos2> = points.iter().map(|&(x, y)| self.p(x, y)).collect();
+        self.painter.add(Shape::line(pts, self.stroke(width)));
+    }
+    fn fill(&self, points: &[(f32, f32)]) {
+        let pts: Vec<Pos2> = points.iter().map(|&(x, y)| self.p(x, y)).collect();
+        self.painter
+            .add(Shape::convex_polygon(pts, self.color, Stroke::NONE));
+    }
+    fn rect(&self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
+        self.painter.rect_filled(
+            Rect::from_min_max(self.p(x0, y0), self.p(x1, y1)),
+            self.len(r),
+            self.color,
+        );
+    }
+    fn rect_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, width: f32) {
+        self.painter.rect_stroke(
+            Rect::from_min_max(self.p(x0, y0), self.p(x1, y1)),
+            self.len(r),
+            self.stroke(width),
+            egui::StrokeKind::Middle,
+        );
+    }
+    fn circle(&self, x: f32, y: f32, r: f32) {
+        self.painter
+            .circle_filled(self.p(x, y), self.len(r), self.color);
+    }
+    fn ring(&self, x: f32, y: f32, r: f32, width: f32) {
+        self.painter
+            .circle_stroke(self.p(x, y), self.len(r), self.stroke(width));
+    }
+    /// Arc from angle `a0` to `a1` (radians, 0 = right, clockwise on screen).
+    fn arc(&self, x: f32, y: f32, r: f32, a0: f32, a1: f32, width: f32) {
+        let steps = 18;
+        let pts: Vec<(f32, f32)> = (0..=steps)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+                (x + r * a.cos(), y + r * a.sin())
+            })
+            .collect();
+        self.line(&pts, width);
+    }
+    fn arrow_head(&self, tip: (f32, f32), dir: (f32, f32), size: f32) {
+        let (dx, dy) = dir;
+        let n = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let (dx, dy) = (dx / n, dy / n);
+        let (px, py) = (-dy, dx);
+        self.fill(&[
+            tip,
+            (
+                tip.0 - dx * size + px * size * 0.6,
+                tip.1 - dy * size + py * size * 0.6,
+            ),
+            (
+                tip.0 - dx * size - px * size * 0.6,
+                tip.1 - dy * size - py * size * 0.6,
+            ),
+        ]);
+    }
+}
+
+pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let side = rect.width().min(rect.height());
+    let rect = Rect::from_center_size(rect.center(), vec2(side, side));
+    let c = Canvas {
+        painter,
+        rect,
+        color,
+    };
+    const W: f32 = 0.085;
+    match icon {
+        Icon::Play => c.fill(&[(0.3, 0.18), (0.82, 0.5), (0.3, 0.82)]),
+        Icon::Pause => {
+            c.rect(0.26, 0.2, 0.42, 0.8, 0.04);
+            c.rect(0.58, 0.2, 0.74, 0.8, 0.04);
+        }
+        Icon::Previous => {
+            c.rect(0.2, 0.24, 0.3, 0.76, 0.03);
+            c.fill(&[(0.8, 0.22), (0.8, 0.78), (0.32, 0.5)]);
+        }
+        Icon::Next => {
+            c.rect(0.7, 0.24, 0.8, 0.76, 0.03);
+            c.fill(&[(0.2, 0.22), (0.2, 0.78), (0.68, 0.5)]);
+        }
+        Icon::Shuffle => {
+            c.line(&[(0.12, 0.3), (0.32, 0.3), (0.62, 0.7), (0.78, 0.7)], W);
+            c.line(&[(0.12, 0.7), (0.32, 0.7), (0.62, 0.3), (0.78, 0.3)], W);
+            c.arrow_head((0.92, 0.3), (1.0, 0.0), 0.15);
+            c.arrow_head((0.92, 0.7), (1.0, 0.0), 0.15);
+        }
+        Icon::Repeat | Icon::RepeatOne => {
+            c.line(&[(0.16, 0.6), (0.16, 0.3), (0.68, 0.3)], W);
+            c.line(&[(0.84, 0.4), (0.84, 0.7), (0.32, 0.7)], W);
+            c.arrow_head((0.9, 0.3), (1.0, 0.0), 0.22);
+            c.arrow_head((0.1, 0.7), (-1.0, 0.0), 0.22);
+            if icon == Icon::RepeatOne {
+                c.line(&[(0.44, 0.46), (0.52, 0.41), (0.52, 0.6)], 0.075);
+            }
+        }
+        Icon::Queue => {
+            c.rect(0.16, 0.24, 0.84, 0.32, 0.04);
+            c.rect(0.16, 0.46, 0.84, 0.54, 0.04);
+            c.rect(0.16, 0.68, 0.56, 0.76, 0.04);
+            c.fill(&[(0.66, 0.62), (0.66, 0.84), (0.86, 0.73)]);
+        }
+        Icon::Volume | Icon::Muted => {
+            c.fill(&[
+                (0.12, 0.38),
+                (0.28, 0.38),
+                (0.48, 0.2),
+                (0.48, 0.8),
+                (0.28, 0.62),
+                (0.12, 0.62),
+            ]);
+            if icon == Icon::Muted {
+                c.line(&[(0.62, 0.38), (0.86, 0.62)], W);
+                c.line(&[(0.86, 0.38), (0.62, 0.62)], W);
+            } else {
+                c.arc(0.48, 0.5, 0.16, -0.9, 0.9, W);
+                c.arc(0.48, 0.5, 0.32, -0.9, 0.9, W);
+            }
+        }
+        Icon::Search => {
+            c.ring(0.43, 0.43, 0.24, W);
+            c.line(&[(0.61, 0.61), (0.84, 0.84)], 0.1);
+        }
+        Icon::Settings => {
+            c.ring(0.5, 0.5, 0.17, W);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                c.line(
+                    &[
+                        (0.5 + 0.27 * a.cos(), 0.5 + 0.27 * a.sin()),
+                        (0.5 + 0.38 * a.cos(), 0.5 + 0.38 * a.sin()),
+                    ],
+                    0.12,
+                );
+            }
+            c.ring(0.5, 0.5, 0.29, 0.06);
+        }
+        Icon::Albums => {
+            c.rect_line(0.16, 0.16, 0.46, 0.46, 0.06, W);
+            c.rect_line(0.54, 0.16, 0.84, 0.46, 0.06, W);
+            c.rect_line(0.16, 0.54, 0.46, 0.84, 0.06, W);
+            c.rect_line(0.54, 0.54, 0.84, 0.84, 0.06, W);
+        }
+        Icon::Artists => {
+            c.ring(0.5, 0.34, 0.15, W);
+            c.arc(0.5, 0.86, 0.3, -std::f32::consts::PI, 0.0, W);
+        }
+        Icon::Disc => {
+            c.ring(0.5, 0.5, 0.36, W);
+            c.ring(0.5, 0.5, 0.13, 0.07);
+            c.arc(0.5, 0.5, 0.25, -2.8, -1.7, 0.06);
+            c.arc(0.5, 0.5, 0.25, 0.35, 1.45, 0.06);
+        }
+        Icon::Folder => {
+            c.line(
+                &[
+                    (0.14, 0.3),
+                    (0.4, 0.3),
+                    (0.48, 0.38),
+                    (0.86, 0.38),
+                    (0.86, 0.76),
+                    (0.14, 0.76),
+                    (0.14, 0.3),
+                ],
+                W,
+            );
+        }
+        Icon::Server => {
+            c.rect_line(0.16, 0.2, 0.84, 0.46, 0.06, W);
+            c.rect_line(0.16, 0.54, 0.84, 0.8, 0.06, W);
+            c.circle(0.3, 0.33, 0.045);
+            c.circle(0.3, 0.67, 0.045);
+        }
+        Icon::Plus => {
+            c.line(&[(0.5, 0.2), (0.5, 0.8)], W);
+            c.line(&[(0.2, 0.5), (0.8, 0.5)], W);
+        }
+        Icon::Close => {
+            c.line(&[(0.26, 0.26), (0.74, 0.74)], W);
+            c.line(&[(0.74, 0.26), (0.26, 0.74)], W);
+        }
+        Icon::Back => c.line(&[(0.62, 0.2), (0.32, 0.5), (0.62, 0.8)], 0.1),
+        Icon::Bars => {
+            c.rect(0.2, 0.42, 0.32, 0.8, 0.03);
+            c.rect(0.44, 0.22, 0.56, 0.8, 0.03);
+            c.rect(0.68, 0.52, 0.8, 0.8, 0.03);
+        }
+        Icon::Refresh => {
+            c.arc(0.5, 0.5, 0.28, -1.2, 4.2, W);
+            let a: f32 = -1.2;
+            c.arrow_head(
+                (0.5 + 0.28 * a.cos() + 0.06, 0.5 + 0.28 * a.sin() + 0.02),
+                (1.0, 0.45),
+                0.15,
+            );
+        }
+    }
+}

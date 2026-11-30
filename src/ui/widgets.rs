@@ -156,9 +156,9 @@ pub fn pill(
 
 /// A small selectable chip, used for sort orders and options.
 pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), theme::sans(12.5), Color32::PLACEHOLDER);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), theme::sans(12.5), Color32::PLACEHOLDER);
     let size = vec2(galley.size().x + 22.0, 28.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {

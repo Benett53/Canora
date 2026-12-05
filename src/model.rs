@@ -43,10 +43,57 @@ pub struct Track {
     /// MusicBrainz recording id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mbid: Option<String>,
+    /// When the track joined the library, in seconds since 1970; `0` when unknown.
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    pub added: u64,
 }
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
+}
+
+fn is_zero64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// A playlist as its source lists it; the tracks are loaded separately.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Playlist {
+    pub id: String,
+    pub source: String,
+    pub name: String,
+    pub track_count: u32,
+    pub duration: f64,
+    pub cover: Option<String>,
+    /// `false` for playlists someone else owns on the server.
+    pub editable: bool,
+}
+
+/// Seconds since 1970 of an ISO 8601 time such as `2024-03-01T18:20:05.123Z`.
+/// Time zones other than UTC are taken as UTC; a day either way does not
+/// matter for "recently added".
+pub fn parse_date(text: &str) -> u64 {
+    let num = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let (Some(y), Some(m), Some(d)) = (num(0..4), num(5..7), num(8..10)) else {
+        return 0;
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return 0;
+    }
+    let (h, min, s) = (
+        num(11..13).unwrap_or(0),
+        num(14..16).unwrap_or(0),
+        num(17..19).unwrap_or(0),
+    );
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (days * 86_400 + h * 3600 + min * 60 + s).max(0) as u64
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -504,5 +551,13 @@ mod tests {
     fn sort_key_skips_the() {
         assert_eq!(sort_key("The Beatles"), "beatles");
         assert_eq!(sort_key("Theatre"), "theatre");
+    }
+
+    #[test]
+    fn dates_become_seconds() {
+        assert_eq!(parse_date("1970-01-01T00:00:00Z"), 0);
+        assert_eq!(parse_date("2024-03-01T18:20:05.123Z"), 1_709_317_205);
+        assert_eq!(parse_date("2000-02-29"), 951_782_400);
+        assert_eq!(parse_date("garbage"), 0);
     }
 }

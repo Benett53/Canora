@@ -5,6 +5,8 @@ mod covers;
 mod eq;
 mod instance;
 mod library;
+mod m3u;
+mod mix;
 mod model;
 mod player;
 mod remote;

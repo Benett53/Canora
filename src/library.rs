@@ -16,7 +16,9 @@ use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, StreamQuality, fnv};
-use crate::model::{Album, LOCAL_SOURCE, Lyrics, Matcher, Track, sort_key};
+use crate::m3u;
+use crate::mix::{self, Candidate, Rng, Seed};
+use crate::model::{Album, LOCAL_SOURCE, Lyrics, Matcher, Playlist, Track, sort_key};
 use crate::source::{Backend, MediaInput, Result};
 
 /// Formats the decoder plays. Opus is missing from it, so it is not listed.
@@ -117,13 +119,77 @@ impl Contents {
             bit_depth: e.bit_depth,
             channels: e.channels,
             mbid: e.mbid.clone(),
+            added: e.mtime,
         })
     }
+
+    /// The track at `path`, or what the playlist said about a file that is
+    /// not in the library (any more).
+    fn track_or_item(&self, item: &m3u::Item) -> Track {
+        if let Some(track) = self.position(&item.path).and_then(|i| self.track(i)) {
+            return track;
+        }
+        let stem = item
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Track {
+            id: item.path.to_string_lossy().into_owned(),
+            source: LOCAL_SOURCE.into(),
+            title: item.title.clone().unwrap_or(stem),
+            artist: item.artist.clone().unwrap_or_default(),
+            duration: item.duration,
+            format: item
+                .path
+                .extension()
+                .map(|x| x.to_string_lossy().to_lowercase()),
+            ..Default::default()
+        }
+    }
+
+    fn summary(&self, id: &str, items: &[m3u::Item]) -> Playlist {
+        let duration = items
+            .iter()
+            .map(|item| match self.position(&item.path) {
+                Some(i) => self.entries[i].duration,
+                None => item.duration,
+            })
+            .sum();
+        let cover = items.iter().find_map(|item| {
+            let i = self.position(&item.path)?;
+            self.albums.get(*self.album_of.get(i)? as usize)?.cover.clone()
+        });
+        Playlist {
+            id: id.to_string(),
+            source: LOCAL_SOURCE.into(),
+            name: m3u::name_of(id),
+            track_count: items.len() as u32,
+            duration,
+            cover,
+            editable: true,
+        }
+    }
+}
+
+fn read_playlist(dir: &Path, id: &str) -> Result<Vec<m3u::Item>> {
+    if !m3u::is_safe_id(id) {
+        return Err("not a playlist".into());
+    }
+    let path = dir.join(id);
+    let meta = std::fs::metadata(&path).map_err(|_| "the playlist is gone")?;
+    if meta.len() > 16 * 1024 * 1024 {
+        return Err("the playlist file is too large".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(m3u::parse(&String::from_utf8_lossy(&bytes), dir))
 }
 
 #[derive(Default)]
 pub struct LocalLibrary {
     contents: RwLock<Contents>,
+    /// Where playlists live; empty means the usual folder (tests set it).
+    playlist_dir: PathBuf,
 }
 
 fn index_path() -> PathBuf {
@@ -132,7 +198,7 @@ fn index_path() -> PathBuf {
 
 /// Hand memory freed after a scan back to the system. glibc keeps it
 /// otherwise, and the process looks larger than it is.
-fn release_memory() {
+pub fn release_memory() {
     // SAFETY: malloc_trim only walks the allocator's own free lists.
     unsafe {
         libc::malloc_trim(0);
@@ -140,6 +206,14 @@ fn release_memory() {
 }
 
 impl LocalLibrary {
+    fn playlist_dir(&self) -> PathBuf {
+        if self.playlist_dir.as_os_str().is_empty() {
+            m3u::dir()
+        } else {
+            self.playlist_dir.clone()
+        }
+    }
+
     /// The library as cached by the last scan.
     pub fn from_cache() -> Self {
         let entries = std::fs::read(index_path())
@@ -676,6 +750,163 @@ impl Backend for LocalLibrary {
             hint: track.format.clone(),
         })
     }
+
+    fn songs(&self) -> Result<Vec<Track>> {
+        let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        // Album order, then disc and track: the order the library shows.
+        Ok(contents
+            .albums
+            .iter()
+            .filter_map(|a| contents.members.get(&a.id))
+            .flatten()
+            .filter_map(|&i| contents.track(i as usize))
+            .collect())
+    }
+
+    fn mix(&self, seed: &Seed, count: usize, avoid: &HashSet<String>) -> Result<Vec<Track>> {
+        let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        // For an artist mix: the genres the artist plays, by share.
+        let mut artist_genres: HashMap<String, f64> = HashMap::new();
+        if let Seed::Artist(name) = seed {
+            let mut total: f64 = 0.0;
+            for e in &contents.entries {
+                if e.artist.eq_ignore_ascii_case(name)
+                    || e.album_artist.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name))
+                {
+                    if let Some(g) = &e.genre {
+                        *artist_genres.entry(g.to_lowercase()).or_default() += 1.0;
+                    }
+                    total += 1.0;
+                }
+            }
+            for share in artist_genres.values_mut() {
+                *share /= total.max(1.0);
+            }
+        }
+        let mut candidates = Vec::new();
+        let mut positions = Vec::new();
+        for (i, e) in contents.entries.iter().enumerate() {
+            let id = e.path.to_string_lossy();
+            if avoid.contains(id.as_ref()) {
+                continue;
+            }
+            let weight = match seed {
+                Seed::Everything => 1.0,
+                Seed::Genre(g) => {
+                    if e.genre.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Seed::Decade(d) => {
+                    if e.year > 0 && e.year / 10 * 10 == *d {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Seed::Artist(name) => {
+                    let own = e.artist.eq_ignore_ascii_case(name)
+                        || e.album_artist.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name));
+                    if own {
+                        3.0
+                    } else {
+                        e.genre
+                            .as_ref()
+                            .and_then(|g| artist_genres.get(&g.to_lowercase()))
+                            .copied()
+                            .unwrap_or(0.0)
+                    }
+                }
+                Seed::Track(t) => mix::likeness(t, &id, &e.artist, e.genre.as_deref(), e.year),
+            };
+            if weight > 0.0 {
+                candidates.push(Candidate {
+                    weight,
+                    artist: &e.artist,
+                });
+                positions.push(i);
+            }
+        }
+        let picked = mix::choose(&candidates, count, &mut Rng::new());
+        Ok(picked
+            .into_iter()
+            .filter_map(|k| contents.track(positions[k]))
+            .collect())
+    }
+
+    fn playlists(&self) -> Result<Vec<Playlist>> {
+        let dir = self.playlist_dir();
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            return Ok(Vec::new());
+        };
+        let mut ids: Vec<String> = read
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| m3u::is_safe_id(name))
+            .collect();
+        ids.sort_by_cached_key(|id| id.to_lowercase());
+        let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| Some(contents.summary(id, &read_playlist(&dir, id).ok()?)))
+            .collect())
+    }
+
+    fn playlist_tracks(&self, id: &str) -> Result<Vec<Track>> {
+        let items = read_playlist(&self.playlist_dir(), id)?;
+        let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        Ok(items.iter().map(|item| contents.track_or_item(item)).collect())
+    }
+
+    fn save_playlist(&self, id: Option<&str>, name: &str, tracks: &[Track]) -> Result<Playlist> {
+        if let Some(id) = id
+            && !m3u::is_safe_id(id)
+        {
+            return Err("not a playlist".into());
+        }
+        let dir = self.playlist_dir();
+        config::private_dir(&dir).map_err(|e| format!("the playlist folder: {e}"))?;
+        // Keep the file name when the name stays; otherwise find a free one.
+        let wanted = m3u::file_name(name);
+        let new_id = match id {
+            Some(current) if m3u::name_of(current) == m3u::name_of(&wanted) => current.to_string(),
+            _ => {
+                let stem = m3u::name_of(&wanted);
+                let mut candidate = wanted.clone();
+                let mut n = 2;
+                while dir.join(&candidate).exists() && Some(candidate.as_str()) != id {
+                    candidate = format!("{stem} ({n}).m3u8");
+                    n += 1;
+                }
+                candidate
+            }
+        };
+        let tracks: Vec<Track> = tracks
+            .iter()
+            .filter(|t| t.source == LOCAL_SOURCE)
+            .cloned()
+            .collect();
+        config::write_private(&dir.join(&new_id), m3u::write(&tracks).as_bytes())
+            .map_err(|e| format!("the playlist could not be written: {e}"))?;
+        if let Some(old) = id
+            && old != new_id
+        {
+            let _ = std::fs::remove_file(dir.join(old));
+        }
+        let items = read_playlist(&dir, &new_id)?;
+        let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        Ok(contents.summary(&new_id, &items))
+    }
+
+    fn delete_playlist(&self, id: &str) -> Result<()> {
+        if !m3u::is_safe_id(id) {
+            return Err("not a playlist".into());
+        }
+        std::fs::remove_file(self.playlist_dir().join(id)).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -767,6 +998,81 @@ mod tests {
         };
         assert!(library.lyrics(&other).unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playlists_are_saved_renamed_and_deleted() {
+        let dir = std::env::temp_dir().join(format!("canora-pl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let library = LocalLibrary {
+            playlist_dir: dir.clone(),
+            ..Default::default()
+        };
+        library.replace(vec![
+            entry("/m/a/1.flac", "Alpha", "X", None, 1),
+            entry("/m/a/2.flac", "Alpha", "X", None, 2),
+        ]);
+        let tracks = library.songs().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert!(library.playlists().unwrap().is_empty());
+
+        let created = library.save_playlist(None, "Road/trip", &tracks).unwrap();
+        assert_eq!(created.id, "Road trip.m3u8");
+        assert_eq!(created.track_count, 2);
+        assert_eq!(created.duration, 200.0);
+        // The same name again gets its own file.
+        let second = library.save_playlist(None, "Road trip", &tracks[..1]).unwrap();
+        assert_eq!(second.id, "Road trip (2).m3u8");
+
+        let renamed = library
+            .save_playlist(Some(&created.id), "Night", &tracks[1..])
+            .unwrap();
+        assert_eq!(renamed.id, "Night.m3u8");
+        assert!(!dir.join("Road trip.m3u8").exists());
+        let back = library.playlist_tracks(&renamed.id).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].title, "t2");
+
+        // A file that left the library keeps its place in the list.
+        std::fs::write(dir.join("Gone.m3u8"), "#EXTINF:30,Y - Lost\n/m/z/9.flac\n").unwrap();
+        let gone = library.playlist_tracks("Gone.m3u8").unwrap();
+        assert_eq!(gone[0].title, "Lost");
+        assert_eq!(gone[0].artist, "Y");
+
+        let names: Vec<String> = library.playlists().unwrap().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["Gone", "Night", "Road trip (2)"]);
+        library.delete_playlist("Night.m3u8").unwrap();
+        assert!(library.delete_playlist("../escape.m3u8").is_err());
+        assert!(library.playlist_tracks("../x.m3u8").is_err());
+        assert_eq!(library.playlists().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mixes_follow_the_seed() {
+        let library = LocalLibrary::default();
+        let mut a = entry("/m/a/1.flac", "A", "X", None, 1);
+        a.genre = Some("Jazz".into());
+        let mut b = entry("/m/b/1.flac", "B", "Y", None, 1);
+        b.genre = Some("Metal".into());
+        b.year = 1985;
+        let mut c = entry("/m/c/1.flac", "C", "Z", None, 1);
+        c.genre = Some("Jazz".into());
+        library.replace(vec![a, b, c]);
+        let none = HashSet::new();
+        let jazz = library.mix(&Seed::Genre("jazz".into()), 10, &none).unwrap();
+        assert_eq!(jazz.len(), 2);
+        assert!(jazz.iter().all(|t| t.genre.as_deref() == Some("Jazz")));
+        let eighties = library.mix(&Seed::Decade(1980), 10, &none).unwrap();
+        assert_eq!(eighties.len(), 1);
+        let avoid: HashSet<String> = ["/m/a/1.flac".to_string()].into();
+        let rest = library.mix(&Seed::Everything, 10, &avoid).unwrap();
+        assert_eq!(rest.len(), 2);
+        let like = library
+            .mix(&Seed::Track(Box::new(jazz[0].clone())), 10, &none)
+            .unwrap();
+        assert_eq!(like.len(), 1);
+        assert_ne!(like[0].id, jazz[0].id);
     }
 
     #[test]

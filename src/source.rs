@@ -1,13 +1,14 @@
 //! The interface every music source implements, and the HTTP plumbing the
 //! servers share.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::config::StreamQuality;
-use crate::model::{Album, Lyrics, Track};
+use crate::mix::Seed;
+use crate::model::{Album, Lyrics, Playlist, Track};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -35,6 +36,28 @@ pub trait Backend: Send + Sync {
     /// Lyrics for the track, synced where the source has times.
     fn lyrics(&self, _track: &Track) -> Result<Option<Lyrics>> {
         Ok(None)
+    }
+    /// Every track of the source.
+    fn songs(&self) -> Result<Vec<Track>> {
+        Err("this source cannot list all its songs".into())
+    }
+    fn playlists(&self) -> Result<Vec<Playlist>> {
+        Ok(Vec::new())
+    }
+    fn playlist_tracks(&self, _id: &str) -> Result<Vec<Track>> {
+        Err("this source has no playlists".into())
+    }
+    /// Create a playlist (`id` is `None`) or replace the name and tracks of
+    /// an existing one.
+    fn save_playlist(&self, _id: Option<&str>, _name: &str, _tracks: &[Track]) -> Result<Playlist> {
+        Err("this source cannot save playlists".into())
+    }
+    fn delete_playlist(&self, _id: &str) -> Result<()> {
+        Err("this source cannot delete playlists".into())
+    }
+    /// Up to `count` tracks for the Auto DJ, none of them in `avoid`.
+    fn mix(&self, _seed: &Seed, _count: usize, _avoid: &HashSet<String>) -> Result<Vec<Track>> {
+        Err("this source has no Auto DJ".into())
     }
 }
 

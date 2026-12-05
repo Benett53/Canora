@@ -455,11 +455,29 @@ pub fn cover(ui: &Ui, rect: Rect, texture: Option<TextureId>, seed: &str, radius
 /// Deep two-tone gradient from the album name plus its initial, so albums
 /// without art still look deliberate and stay distinguishable.
 pub fn placeholder(painter: &Painter, rect: Rect, seed: &str, radius: f32) {
+    wash(painter, rect, seed, radius, 1.0);
+    let initial: String = seed
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "·".into());
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initial,
+        theme::serif(rect.height() * 0.42),
+        theme::white(70),
+    );
+}
+
+/// The placeholder's two-tone gradient alone; `light` above 1 brightens it.
+pub fn wash(painter: &Painter, rect: Rect, seed: &str, radius: f32, light: f32) {
     let hash = fnv(seed.as_bytes());
     let hue = (hash % 360) as f32;
-    let a = hsl(hue, 0.32, 0.22);
-    let b = hsl((hue + 40.0) % 360.0, 0.38, 0.11);
-    painter.rect_filled(rect, CornerRadius::same(radius as u8), b);
+    let a = hsl(hue, 0.32, 0.22 * light);
+    let b = hsl((hue + 40.0) % 360.0, 0.38, 0.11 * light);
+    // The rim takes the middle tone so the inset gradient has no hard edge.
+    painter.rect_filled(rect, CornerRadius::same(radius as u8), theme::mix(a, b, 0.6));
     // Diagonal wash, inset so it stays inside the rounded corners.
     let inner = rect.shrink(radius * 0.3);
     let mut mesh = Mesh::default();
@@ -479,18 +497,6 @@ pub fn placeholder(painter: &Painter, rect: Rect, seed: &str, radius: f32) {
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(mesh);
-    let initial: String = seed
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "·".into());
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initial,
-        theme::serif(rect.height() * 0.42),
-        theme::white(70),
-    );
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> Color32 {

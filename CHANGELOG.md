@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Playlists: create, rename, delete, reorder by dragging, add tracks, albums or the queue. Local playlists are `.m3u8` files; Subsonic and Jellyfin playlists are kept on the server.
+- Songs view with all tracks of a source, sortable by title, artist, album, year or date added, with a filter.
+- Auto DJ: keeps the queue going from the whole library, a genre, a decade, an artist or a track, without repeats and with artists spread out.
+
 ## 0.2.0
 
 - 10-band equalizer with presets.

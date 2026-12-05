@@ -121,6 +121,108 @@ mod live {
         backend.scrobble(&track);
     }
 
+    /// Songs, playlists and the Auto DJ. Creates and deletes a playlist
+    /// called "Canora test" on the server.
+    fn exercise_lists(backend: Arc<dyn Backend>) {
+        use crate::mix::Seed;
+        use std::collections::HashSet;
+        let songs = backend.songs().expect("songs");
+        assert!(songs.len() >= 4, "too few songs");
+        let unique: HashSet<&str> = songs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(unique.len(), songs.len(), "songs repeat across pages");
+
+        let first: Vec<_> = songs[..3].to_vec();
+        let created = backend
+            .save_playlist(None, "Canora test", &first)
+            .expect("create");
+        assert_eq!(created.name, "Canora test");
+        assert_eq!(created.track_count, 3);
+        let listed = backend.playlists().expect("playlists");
+        assert!(listed.iter().any(|p| p.id == created.id), "not listed");
+        let ids = |t: &[crate::model::Track]| t.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let back = backend.playlist_tracks(&created.id).expect("tracks");
+        assert_eq!(ids(&back), ids(&first));
+
+        let changed = vec![songs[3].clone(), songs[0].clone()];
+        let saved = backend
+            .save_playlist(Some(&created.id), "Canora test 2", &changed)
+            .expect("save");
+        assert_eq!(saved.name, "Canora test 2");
+        let back = backend.playlist_tracks(&saved.id).expect("tracks");
+        assert_eq!(ids(&back), ids(&changed));
+
+        let none = HashSet::new();
+        let any = backend.mix(&Seed::Everything, 5, &none).expect("mix");
+        assert!(!any.is_empty() && any.len() <= 5);
+        if let Some(genre) = songs.iter().find_map(|t| t.genre.clone()) {
+            let by_genre = backend
+                .mix(&Seed::Genre(genre.clone()), 5, &none)
+                .expect("genre mix");
+            assert!(!by_genre.is_empty());
+            assert!(by_genre.iter().all(|t| t.genre.as_deref() == Some(genre.as_str())));
+        }
+        let like = backend
+            .mix(&Seed::Track(Box::new(songs[0].clone())), 5, &none)
+            .expect("like mix");
+        assert!(like.iter().all(|t| t.id != songs[0].id));
+        let artist = backend
+            .mix(&Seed::Artist(songs[0].artist.clone()), 6, &none)
+            .expect("artist mix");
+        assert!(artist.iter().any(|t| t.artist == songs[0].artist));
+
+        // Long playlists go to the server in several requests.
+        if songs.len() > 120 {
+            let all = backend
+                .save_playlist(Some(&saved.id), "Canora test 2", &songs)
+                .expect("save long");
+            let back = backend.playlist_tracks(&all.id).expect("tracks");
+            assert_eq!(ids(&back), ids(&songs));
+        }
+
+        backend.delete_playlist(&saved.id).expect("delete");
+        let listed = backend.playlists().expect("playlists");
+        assert!(!listed.iter().any(|p| p.id == saved.id), "still listed");
+    }
+
+    #[test]
+    #[ignore]
+    fn subsonic_lists() {
+        let (Some(url), Some(user), Some(pw)) = (
+            env("CANORA_TEST_SUBSONIC"),
+            env("CANORA_TEST_USER"),
+            env("CANORA_TEST_PASSWORD"),
+        ) else {
+            return;
+        };
+        let signed = sign_in(ServerKind::Subsonic, &url, &user, &pw, "d").expect("sign in");
+        exercise_lists(Arc::new(subsonic::Subsonic::new(
+            "s",
+            &url,
+            &user,
+            &signed.secret,
+        )));
+    }
+
+    #[test]
+    #[ignore]
+    fn jellyfin_lists() {
+        let (Some(url), Some(user), Some(pw)) = (
+            env("CANORA_TEST_JELLYFIN"),
+            env("CANORA_TEST_USER"),
+            env("CANORA_TEST_PASSWORD"),
+        ) else {
+            return;
+        };
+        let signed = sign_in(ServerKind::Jellyfin, &url, &user, &pw, "dev-1").expect("sign in");
+        exercise_lists(Arc::new(jellyfin::Jellyfin::new(
+            "j",
+            &url,
+            &signed.user_id,
+            &signed.secret,
+            "dev-1",
+        )));
+    }
+
     #[test]
     #[ignore]
     fn subsonic_server() {

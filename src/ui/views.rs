@@ -10,10 +10,11 @@ use egui::{
 use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
 use super::widgets::{self, PillStyle};
-use super::{Action, App, Intent, Load, Sort, SourceKind, View, plural};
+use super::{Action, App, Intent, Load, Pick, Sort, SourceKind, View, plural};
 use crate::config::Repeat;
 use crate::covers::Covers;
-use crate::model::{Album, Artist, Track, format_length, format_time};
+use crate::mix::Seed;
+use crate::model::{Album, Artist, Playlist, Track, format_length, format_time};
 use crate::player::{Command, PlayState};
 
 const SIDEBAR: f32 = 238.0;
@@ -83,6 +84,9 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 View::Artists => artists_page(app, ui, actions),
                 View::Artist(name) => artist_page(app, ui, &name, actions),
                 View::Album(album) => album_page(app, ui, &album, actions),
+                View::Songs => super::lists::songs_page(app, ui, actions),
+                View::Playlist(playlist) => super::lists::playlist_page(app, ui, &playlist, actions),
+                View::AutoDj => super::lists::dj_page(app, ui, actions),
                 View::Search => search_page(app, ui, actions),
                 View::NowPlaying => now_playing(app, ui, actions),
                 View::Settings => super::settings::page(app, ui, actions),
@@ -239,6 +243,35 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if widgets::nav_item(
         ui,
         "pages",
+        Icon::Songs,
+        "Songs",
+        None,
+        app.view == View::Songs,
+        accent,
+        None,
+    )
+    .clicked()
+    {
+        actions.push(Action::Navigate(View::Songs));
+    }
+    let dj_dot = app.dj.as_ref().map(|_| accent);
+    if widgets::nav_item(
+        ui,
+        "pages",
+        Icon::Radio,
+        "Auto DJ",
+        None,
+        app.view == View::AutoDj,
+        accent,
+        dj_dot,
+    )
+    .clicked()
+    {
+        actions.push(Action::Navigate(View::AutoDj));
+    }
+    if widgets::nav_item(
+        ui,
+        "pages",
         Icon::Disc,
         "Now playing",
         None,
@@ -252,15 +285,97 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     ui.add_space(18.0);
 
-    widgets::caps(ui, "Sources", FAINT);
-    ui.add_space(4.0);
     let bottom_reserve = 46.0;
     let height = (ui.available_height() - bottom_reserve).max(40.0);
+    let source_id = app.current_source().id.clone();
+    let playlists = match app.playlists.get(&source_id) {
+        Some(Load::Ready(list)) => Some(list.clone()),
+        _ => None,
+    };
     egui::ScrollArea::vertical()
         .id_salt("sources")
         .max_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::caps(ui, "Playlists", FAINT);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    if widgets::icon_button(ui, Icon::Plus, 22.0, DIM, "New playlist").clicked() {
+                        actions.push(Action::AddToPlaylist(None, Pick::Tracks(Vec::new())));
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            match &playlists {
+                Some(list) if list.is_empty() => {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("None yet")
+                            .font(theme::sans(12.5))
+                            .color(FAINT),
+                    );
+                    ui.add_space(4.0);
+                }
+                Some(list) => {
+                    for playlist in list.iter() {
+                        let on = matches!(&app.view, View::Playlist(p) if p.id == playlist.id && p.source == playlist.source);
+                        let count = playlist.track_count.to_string();
+                        let response = widgets::nav_item(
+                            ui,
+                            "pages",
+                            Icon::Playlist,
+                            &playlist.name,
+                            Some(&count),
+                            on,
+                            accent,
+                            None,
+                        );
+                        if response.clicked() {
+                            actions.push(Action::Navigate(View::Playlist(playlist.clone())));
+                        }
+                        response.context_menu(|ui| {
+                            ui.set_min_width(170.0);
+                            if ui.button("Play").clicked() {
+                                actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Play));
+                                ui.close();
+                            }
+                            if ui.button("Shuffle").clicked() {
+                                actions
+                                    .push(Action::PlayPlaylist(playlist.clone(), Intent::Shuffle));
+                                ui.close();
+                            }
+                            if ui.button("Add to queue").clicked() {
+                                actions
+                                    .push(Action::PlayPlaylist(playlist.clone(), Intent::Append));
+                                ui.close();
+                            }
+                            if playlist.editable {
+                                ui.separator();
+                                if ui.button("Rename…").clicked() {
+                                    actions.push(Action::Ask(super::Dialog::Rename {
+                                        playlist: playlist.clone(),
+                                        name: playlist.name.clone(),
+                                    }));
+                                    ui.close();
+                                }
+                                if ui.button("Delete…").clicked() {
+                                    actions.push(Action::Ask(super::Dialog::Delete(
+                                        playlist.clone(),
+                                    )));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                }
+                None => {
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(14.0);
+            widgets::caps(ui, "Sources", FAINT);
+            ui.add_space(4.0);
             for (i, source) in app.sources.iter().enumerate() {
                 let icon = match source.kind {
                     SourceKind::Local => Icon::Folder,
@@ -482,6 +597,19 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             {
                 actions.push(Action::ToggleQueue);
             }
+            let tip = match &app.dj {
+                Some(dj) => format!("Auto DJ: {} (click to stop)", dj.seed.label()),
+                None => "Auto DJ".to_string(),
+            };
+            if widgets::toggle_icon(ui, Icon::Radio, 32.0, app.dj.is_some(), accent, &tip)
+                .clicked()
+            {
+                actions.push(if app.dj.is_some() {
+                    Action::StopDj
+                } else {
+                    Action::Navigate(View::AutoDj)
+                });
+            }
         },
     );
 }
@@ -542,7 +670,7 @@ fn seek_bar(app: &mut App, ui: &mut Ui, rect: Rect, thick: f32, actions: &mut Ve
 // --- Page furniture ------------------------------------------------------------
 
 /// Big serif page title with a line of detail and optional back button.
-fn header(
+pub(super) fn header(
     app: &App,
     ui: &mut Ui,
     title: &str,
@@ -580,7 +708,7 @@ fn header(
     ui.add_space(18.0);
 }
 
-fn empty(ui: &mut Ui, title: &str, detail: &str) -> egui::Response {
+pub(super) fn empty(ui: &mut Ui, title: &str, detail: &str) -> egui::Response {
     ui.add_space(60.0);
     ui.vertical_centered(|ui| {
         ui.label(
@@ -615,7 +743,7 @@ fn sorted(albums: &Arc<Vec<Album>>, sort: Sort) -> Arc<Vec<Album>> {
     }
 }
 
-fn source_status(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
+pub(super) fn source_status(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
     let index = app.source;
     let source = app.current_source();
     match &source.albums {
@@ -728,15 +856,17 @@ fn albums_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             list
         }
     };
-    album_grid(ui, &mut app.covers, accent, &albums, "grid", actions);
+    let playlists = app.editable_playlists(&app.current_source().id.clone());
+    album_grid(ui, &mut app.covers, accent, &albums, "grid", &playlists, actions);
 }
 
-fn album_grid(
+pub(super) fn album_grid(
     ui: &mut Ui,
     covers: &mut Covers,
     accent: Color32,
     albums: &[Album],
     salt: &str,
+    playlists: &[Playlist],
     actions: &mut Vec<Action>,
 ) {
     let width = ui.available_width() - 6.0;
@@ -755,7 +885,8 @@ fn album_grid(
                     ui.spacing_mut().item_spacing.x = gap;
                     let start = row * cols;
                     for album in &albums[start..(start + cols).min(albums.len())] {
-                        if let Some(action) = album_card(ui, covers, accent, album, card) {
+                        if let Some(action) = album_card(ui, covers, accent, album, card, playlists)
+                        {
                             actions.push(action);
                         }
                     }
@@ -771,6 +902,7 @@ fn album_card(
     accent: Color32,
     album: &Album,
     size: f32,
+    playlists: &[Playlist],
 ) -> Option<Action> {
     let (rect, response) = ui.allocate_exact_size(vec2(size, size + 56.0), Sense::click());
     let mut action = None;
@@ -839,14 +971,14 @@ fn album_card(
     );
 
     response.context_menu(|ui| {
-        if let Some(a) = album_menu(ui, album) {
+        if let Some(a) = album_menu(ui, album, playlists) {
             action = Some(a);
         }
     });
     action
 }
 
-fn album_menu(ui: &mut Ui, album: &Album) -> Option<Action> {
+fn album_menu(ui: &mut Ui, album: &Album, playlists: &[Playlist]) -> Option<Action> {
     let mut action = None;
     ui.set_min_width(170.0);
     for (label, intent) in [
@@ -860,11 +992,44 @@ fn album_menu(ui: &mut Ui, album: &Album) -> Option<Action> {
             ui.close();
         }
     }
+    if let Some(a) = playlist_menu(ui, playlists, || Pick::Album(album.clone())) {
+        action = Some(a);
+    }
     ui.separator();
     if ui.button("Go to artist").clicked() {
         action = Some(Action::Navigate(View::Artist(album.artist.clone())));
         ui.close();
     }
+    action
+}
+
+/// "Add to playlist" with the playlists that can take it.
+pub(super) fn playlist_menu(
+    ui: &mut Ui,
+    playlists: &[Playlist],
+    pick: impl Fn() -> Pick,
+) -> Option<Action> {
+    let mut action = None;
+    ui.menu_button("Add to playlist", |ui| {
+        ui.set_min_width(180.0);
+        if ui.button("New playlist…").clicked() {
+            action = Some(Action::AddToPlaylist(None, pick()));
+            ui.close();
+        }
+        if !playlists.is_empty() {
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for playlist in playlists {
+                        if ui.button(&playlist.name).clicked() {
+                            action = Some(Action::AddToPlaylist(Some(playlist.clone()), pick()));
+                            ui.close();
+                        }
+                    }
+                });
+        }
+    });
     action
 }
 
@@ -998,9 +1163,17 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
                         } else {
                             (i + 1).to_string()
                         };
-                        if let Some(a) =
-                            track_row(app, ui, track, &number, show_artist, false, &tracks, i)
-                        {
+                        let play = || Action::PlayTracks(tracks.to_vec(), i);
+                        if let Some(a) = track_row(
+                            app,
+                            ui,
+                            track,
+                            &number,
+                            show_artist,
+                            false,
+                            &play,
+                            RowExtra::Plain,
+                        ) {
                             actions.push(a);
                         }
                     }
@@ -1019,17 +1192,24 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
         });
 }
 
-/// One row of a track list. Clicking plays `list` from `index`.
+/// Extra entries a row's menu gets where it is shown.
+pub(super) enum RowExtra<'a> {
+    Plain,
+    /// The row is entry `.1` of an editable playlist.
+    Playlist(&'a Playlist, usize),
+}
+
+/// One row of a track list. Clicking does what `play` returns.
 #[allow(clippy::too_many_arguments)]
-fn track_row(
+pub(super) fn track_row(
     app: &mut App,
     ui: &mut Ui,
     track: &Track,
     number: &str,
     show_artist: bool,
     show_album: bool,
-    list: &[Track],
-    index: usize,
+    play: &dyn Fn() -> Action,
+    extra: RowExtra,
 ) -> Option<Action> {
     let accent = app.accent;
     let width = ui.available_width();
@@ -1041,7 +1221,7 @@ fn track_row(
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let mut action = None;
     if response.clicked() {
-        action = Some(Action::PlayTracks(list.to_vec(), index));
+        action = Some(play());
     }
     if ui.is_rect_visible(rect) {
         let current = app
@@ -1145,7 +1325,7 @@ fn track_row(
     response.context_menu(|ui| {
         ui.set_min_width(170.0);
         if ui.button("Play").clicked() {
-            action = Some(Action::PlayTracks(list.to_vec(), index));
+            action = Some(play());
             ui.close();
         }
         if ui.button("Play next").clicked() {
@@ -1156,7 +1336,24 @@ fn track_row(
             action = Some(Action::Queue(vec![track.clone()], Intent::Append));
             ui.close();
         }
+        let playlists = app.editable_playlists(&track.source);
+        if let Some(a) = playlist_menu(ui, &playlists, || Pick::Tracks(vec![track.clone()])) {
+            action = Some(a);
+        }
+        if let RowExtra::Playlist(playlist, index) = &extra
+            && ui.button("Remove from playlist").clicked()
+        {
+            action = Some(Action::EditPlaylist(
+                (*playlist).clone(),
+                super::Edit::Remove(*index),
+            ));
+            ui.close();
+        }
         ui.separator();
+        if ui.button("Auto DJ from this song").clicked() {
+            action = Some(Action::StartDj(Seed::Track(Box::new(track.clone()))));
+            ui.close();
+        }
         if ui.button("Go to artist").clicked() {
             action = Some(Action::Navigate(View::Artist(track.artist.clone())));
             ui.close();
@@ -1287,6 +1484,7 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
     let has = !albums.is_empty();
     let n = name.to_string();
     let mut wanted = None;
+    let mut mix = false;
     header(app, ui, name, &detail, actions, |ui| {
         if has {
             if widgets::pill(
@@ -1304,8 +1502,17 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
             {
                 wanted = Some(Intent::Play);
             }
+            if widgets::pill(ui, "Artist mix", Some(Icon::Radio), PillStyle::Ghost, accent)
+                .on_hover_text("Auto DJ: this artist and others like them")
+                .clicked()
+            {
+                mix = true;
+            }
         }
     });
+    if mix {
+        actions.push(Action::StartDj(Seed::Artist(n.clone())));
+    }
     if let Some(intent) = wanted {
         actions.push(Action::PlayArtist(n, intent));
     }
@@ -1320,7 +1527,8 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
         );
         return;
     }
-    album_grid(ui, &mut app.covers, accent, &albums, "artist-grid", actions);
+    let playlists = app.editable_playlists(&app.current_source().id.clone());
+    album_grid(ui, &mut app.covers, accent, &albums, "artist-grid", &playlists, actions);
 }
 
 // --- Search ---------------------------------------------------------------------------
@@ -1382,7 +1590,8 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             FAINT,
         );
         ui.add_space(8.0);
-        album_grid(ui, &mut app.covers, accent, &albums, "filtered", actions);
+        let playlists = app.editable_playlists(&app.current_source().id.clone());
+        album_grid(ui, &mut app.covers, accent, &albums, "filtered", &playlists, actions);
         return;
     }
 
@@ -1418,11 +1627,14 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 let gap = 22.0;
                 let cols = ((width + gap) / (150.0 + gap)).floor().max(1.0) as usize;
                 let card = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                let playlists = app.editable_playlists(&app.current_source().id.clone());
                 for row in albums.chunks(cols).take(2) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for album in row {
-                            if let Some(a) = album_card(ui, &mut app.covers, accent, album, card) {
+                            if let Some(a) =
+                                album_card(ui, &mut app.covers, accent, album, card, &playlists)
+                            {
                                 actions.push(a);
                             }
                         }
@@ -1439,7 +1651,10 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
                 (_, Some(tracks)) => {
                     for (i, track) in tracks.iter().enumerate() {
-                        if let Some(a) = track_row(app, ui, track, "", true, true, &tracks, i) {
+                        let play = || Action::PlayTracks(tracks.clone(), i);
+                        if let Some(a) =
+                            track_row(app, ui, track, "", true, true, &play, RowExtra::Plain)
+                        {
                             actions.push(a);
                         }
                     }
@@ -1547,8 +1762,8 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 
     // Lyrics and details, top right.
     let tools = Rect::from_min_size(
-        pos2(area.right() - 84.0, area.top() - 6.0),
-        vec2(84.0, 38.0),
+        pos2(area.right() - 126.0, area.top() - 6.0),
+        vec2(126.0, 38.0),
     );
     ui.scope_builder(
         UiBuilder::new()
@@ -1562,6 +1777,11 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 .clicked()
             {
                 actions.push(Action::ToggleLyrics);
+            }
+            if widgets::icon_button(ui, Icon::Radio, 34.0, DIM, "Auto DJ: more like this")
+                .clicked()
+            {
+                actions.push(Action::StartDj(Seed::Track(Box::new(track.clone()))));
             }
         },
     );
@@ -2153,8 +2373,38 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             if !snap.queue.is_empty() && widgets::chip(ui, "Clear", false, accent).clicked() {
                 actions.push(Action::Player(Command::Clear));
             }
+            if !snap.queue.is_empty()
+                && widgets::chip(ui, "Save", false, accent)
+                    .on_hover_text("Save the queue as a playlist")
+                    .clicked()
+            {
+                actions.push(Action::AddToPlaylist(None, Pick::Queue));
+            }
         });
     });
+    if let Some(dj) = &app.dj {
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(accent.gamma_multiply(0.14))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    icons::paint(ui.painter(), rect, Icon::Radio, accent);
+                    ui.label(
+                        egui::RichText::new(format!("Auto DJ · {}", dj.seed.label()))
+                            .font(theme::medium(12.5))
+                            .color(TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::chip(ui, "Stop", false, accent).clicked() {
+                            actions.push(Action::StopDj);
+                        }
+                    });
+                });
+            });
+    }
     let total: f64 = snap.queue.iter().map(|t| t.duration).sum();
     ui.label(
         egui::RichText::new(format!(

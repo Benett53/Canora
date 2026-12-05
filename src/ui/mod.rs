@@ -1,12 +1,13 @@
 //! The window: state, background jobs and the actions views trigger.
 
 mod icons;
+mod lists;
 mod settings;
 mod theme;
 mod views;
 mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,7 +20,8 @@ use crate::config::{Config, ServerConfig, ServerKind};
 use crate::covers::Covers;
 use crate::eq::EqShared;
 use crate::library::LocalLibrary;
-use crate::model::{Album, Artist, LOCAL_SOURCE, Lyrics, Matcher, Track, artists_of};
+use crate::mix::Seed;
+use crate::model::{Album, Artist, LOCAL_SOURCE, Lyrics, Matcher, Playlist, Track, artists_of};
 use crate::player::{self, Command, PlayState, Snapshot};
 use crate::source::Registry;
 use crate::{remote, secrets, update};
@@ -65,9 +67,64 @@ pub enum View {
     Artists,
     Artist(String),
     Album(Album),
+    Songs,
+    Playlist(Playlist),
+    AutoDj,
     Search,
     NowPlaying,
     Settings,
+}
+
+/// Orders of the song list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SongSort {
+    Title,
+    Artist,
+    Album,
+    Year,
+    Added,
+}
+
+/// What goes into a playlist.
+#[derive(Clone)]
+pub enum Pick {
+    Tracks(Vec<Track>),
+    Album(Album),
+    Queue,
+}
+
+/// A change to a playlist made on its page.
+pub enum Edit {
+    Rename(String),
+    Remove(usize),
+    Move(usize, usize),
+}
+
+/// A small window waiting for an answer.
+pub enum Dialog {
+    NewPlaylist {
+        source: String,
+        pick: Pick,
+        name: String,
+    },
+    Rename {
+        playlist: Playlist,
+        name: String,
+    },
+    Delete(Playlist),
+}
+
+/// The Auto DJ keeps the queue going with music like its seed.
+pub struct Dj {
+    pub seed: Seed,
+    pub source: String,
+    busy: bool,
+    /// Asks in a row that brought nothing new.
+    empty: u32,
+    /// Recently added, so they do not come back soon.
+    history: VecDeque<String>,
+    /// Everything fitting has played once: repeats are allowed now.
+    relaxed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +156,15 @@ pub enum Action {
     ToggleLyrics,
     RetryAlbums(usize),
     Details(Track),
+    /// Add to a playlist; `None` asks for a new one's name first.
+    AddToPlaylist(Option<Playlist>, Pick),
+    CreatePlaylist(String, String, Pick),
+    EditPlaylist(Playlist, Edit),
+    DeletePlaylist(Playlist),
+    PlayPlaylist(Playlist, Intent),
+    Ask(Dialog),
+    StartDj(Seed),
+    StopDj,
 }
 
 enum Job {
@@ -128,7 +194,41 @@ enum Job {
         key: (String, String),
         result: Result<Option<Lyrics>, String>,
     },
+    Songs {
+        source: String,
+        result: Result<Vec<Track>, String>,
+    },
+    Playlists {
+        source: String,
+        result: Result<Vec<Playlist>, String>,
+    },
+    PlaylistTracks {
+        source: String,
+        id: String,
+        result: Result<Vec<Track>, String>,
+        intent: Option<Intent>,
+    },
+    PlaylistSaved {
+        source: String,
+        previous: Option<String>,
+        result: Result<(Playlist, Vec<Track>), String>,
+        note: Option<String>,
+        open: bool,
+    },
+    PlaylistDeleted {
+        source: String,
+        id: String,
+        name: String,
+        result: Result<(), String>,
+    },
+    Mix {
+        generation: u64,
+        start: bool,
+        result: Result<Vec<Track>, String>,
+    },
 }
+
+type Op = Box<dyn FnOnce() -> Job + Send>;
 
 /// Source index, order and identity of the album list a sorted copy was made from.
 pub type SortKey = (usize, Sort, usize);
@@ -225,6 +325,22 @@ pub struct App {
     pub backdrop_prev: Option<(egui::TextureHandle, Instant)>,
     pub lyrics: HashMap<(String, String), Load<Option<Arc<Lyrics>>>>,
     pub details: Option<Track>,
+    /// Every song of a source, for the song list.
+    pub songs: HashMap<String, Load<Arc<Vec<Track>>>>,
+    pub song_sort: SongSort,
+    pub song_filter: String,
+    /// Positions into the song list in the shown order, and what made it.
+    pub song_order: Option<(lists::OrderKey, Arc<Vec<u32>>)>,
+    pub playlists: HashMap<String, Load<Arc<Vec<Playlist>>>>,
+    pub playlist_tracks: HashMap<(String, String), Load<Arc<Vec<Track>>>>,
+    /// Playlist changes run one after another on their own thread, so two
+    /// quick additions cannot overwrite each other.
+    ops: Sender<Op>,
+    pub dj: Option<Dj>,
+    dj_generation: u64,
+    pub dialog: Option<Dialog>,
+    /// A playlist row being dragged: its position.
+    pub dragging: Option<usize>,
 }
 
 impl App {
@@ -263,6 +379,19 @@ impl App {
             })
         });
 
+        let (ops, ops_rx) = mpsc::channel::<Op>();
+        {
+            let tx = jobs_tx.clone();
+            let ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("canora-playlists".into())
+                .spawn(move || {
+                    while let Ok(op) = ops_rx.recv() {
+                        let _ = tx.send(op());
+                        ctx.request_repaint();
+                    }
+                });
+        }
         let mut app = Self {
             registry,
             local,
@@ -312,6 +441,17 @@ impl App {
             backdrop_prev: None,
             lyrics: HashMap::new(),
             details: None,
+            songs: HashMap::new(),
+            song_sort: SongSort::Added,
+            song_filter: String::new(),
+            song_order: None,
+            playlists: HashMap::new(),
+            playlist_tracks: HashMap::new(),
+            ops,
+            dj: None,
+            dj_generation: 0,
+            dialog: None,
+            dragging: None,
         };
         app.build_sources();
         app.rescan();
@@ -330,6 +470,10 @@ impl App {
             let _ = tx.send(work());
             wake();
         });
+    }
+
+    fn run_op(&self, op: impl FnOnce() -> Job + Send + 'static) {
+        let _ = self.ops.send(Box::new(op));
     }
 
     fn build_sources(&mut self) {
@@ -395,6 +539,76 @@ impl App {
                 source: id,
             });
         }
+        self.load_playlists(index);
+    }
+
+    pub fn load_playlists(&mut self, index: usize) {
+        let Some(source) = self.sources.get(index) else {
+            return;
+        };
+        let Some(backend) = self.registry.get(&source.id) else {
+            return;
+        };
+        let id = source.id.clone();
+        if !matches!(self.playlists.get(&id), Some(Load::Ready(_))) {
+            self.playlists.insert(id.clone(), Load::Loading);
+        }
+        self.spawn(move || Job::Playlists {
+            result: backend.playlists(),
+            source: id,
+        });
+    }
+
+    fn reload_playlists_of(&mut self, source: &str) {
+        if let Some(i) = self.sources.iter().position(|s| s.id == source) {
+            self.load_playlists(i);
+        }
+    }
+
+    /// Playlists of `source` that can be changed.
+    pub fn editable_playlists(&self, source: &str) -> Vec<Playlist> {
+        match self.playlists.get(source) {
+            Some(Load::Ready(list)) => list.iter().filter(|p| p.editable).cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The song list of the current source, loaded on first need.
+    pub fn current_songs(&mut self) -> Option<&Load<Arc<Vec<Track>>>> {
+        let source = self.current_source().id.clone();
+        if !self.songs.contains_key(&source) {
+            let backend = self.registry.get(&source)?;
+            self.songs.insert(source.clone(), Load::Loading);
+            let id = source.clone();
+            self.spawn(move || Job::Songs {
+                result: backend.songs(),
+                source: id,
+            });
+        }
+        self.songs.get(&source)
+    }
+
+    fn request_playlist(&mut self, playlist: &Playlist, intent: Option<Intent>) {
+        let key = (playlist.source.clone(), playlist.id.clone());
+        if let (Some(intent), Some(Load::Ready(tracks))) = (intent, self.playlist_tracks.get(&key)) {
+            let tracks = tracks.as_ref().clone();
+            self.queue_tracks(tracks, intent);
+            return;
+        }
+        let Some(backend) = self.registry.get(&playlist.source) else {
+            self.notify("This source is not connected.".into(), true);
+            return;
+        };
+        if !matches!(self.playlist_tracks.get(&key), Some(Load::Ready(_))) {
+            self.playlist_tracks.insert(key.clone(), Load::Loading);
+        }
+        let (source, id) = key;
+        self.spawn(move || Job::PlaylistTracks {
+            result: backend.playlist_tracks(&id),
+            source,
+            id,
+            intent,
+        });
     }
 
     pub fn rescan(&mut self) {
@@ -435,6 +649,9 @@ impl App {
     }
 
     fn navigate(&mut self, view: View) {
+        if self.view == View::Songs && view != View::Songs {
+            self.forget_local_songs();
+        }
         if self.view != view {
             self.view_since = Instant::now();
             let previous = std::mem::replace(&mut self.view, view);
@@ -446,6 +663,19 @@ impl App {
         if let View::Album(album) = &self.view {
             let album = album.clone();
             self.request_tracks(&album, None);
+        }
+        if let View::Playlist(playlist) = &self.view {
+            let playlist = playlist.clone();
+            self.request_playlist(&playlist, None);
+        }
+    }
+
+    /// The local song list is quick to make again; holding every track of
+    /// a large library while another page is open is not worth it.
+    fn forget_local_songs(&mut self) {
+        if self.songs.remove(LOCAL_SOURCE).is_some() {
+            self.song_order = None;
+            crate::library::release_memory();
         }
     }
 
@@ -509,6 +739,19 @@ impl App {
     }
 
     fn apply(&mut self, action: Action) {
+        // Choosing what plays ends the Auto DJ; adding to the queue does not.
+        let replaces_queue = match &action {
+            Action::PlayAlbum(_, i)
+            | Action::PlayArtist(_, i)
+            | Action::Queue(_, i)
+            | Action::PlayPlaylist(_, i) => matches!(i, Intent::Play | Intent::Shuffle),
+            Action::PlayTracks(..) | Action::Player(Command::Clear) => true,
+            _ => false,
+        };
+        if replaces_queue && self.dj.is_some() {
+            self.dj = None;
+            self.dj_generation += 1;
+        }
         match action {
             Action::Navigate(view) => {
                 if view == View::Search {
@@ -518,6 +761,9 @@ impl App {
             }
             Action::Back => {
                 if let Some(view) = self.back.pop() {
+                    if self.view == View::Songs && view != View::Songs {
+                        self.forget_local_songs();
+                    }
                     self.view = view;
                     self.view_since = Instant::now();
                 }
@@ -534,7 +780,10 @@ impl App {
                     if !matches!(self.sources[index].albums, Load::Ready(_) | Load::Loading) {
                         self.load_albums(index);
                     }
-                    if !matches!(self.view, View::Albums | View::Artists | View::Search) {
+                    if !matches!(
+                        self.view,
+                        View::Albums | View::Artists | View::Search | View::Songs | View::AutoDj
+                    ) {
                         self.navigate(View::Albums);
                     }
                 }
@@ -558,9 +807,290 @@ impl App {
                 if let Some(source) = self.sources.get_mut(index) {
                     source.albums = Load::Idle;
                 }
+                if let Some(id) = self.sources.get(index).map(|s| s.id.clone()) {
+                    self.songs.remove(&id);
+                }
                 self.reconnect(index);
                 self.load_albums(index);
             }
+            Action::AddToPlaylist(target, pick) => {
+                let pick = self.resolve_queue(pick);
+                let source = match &pick {
+                    Pick::Album(a) => a.source.clone(),
+                    Pick::Tracks(t) => t
+                        .first()
+                        .map(|t| t.source.clone())
+                        .unwrap_or_else(|| self.current_source().id.clone()),
+                    Pick::Queue => self.current_source().id.clone(),
+                };
+                match target {
+                    Some(playlist) => self.add_to_playlist(playlist, pick),
+                    None => {
+                        self.dialog = Some(Dialog::NewPlaylist {
+                            source,
+                            pick,
+                            name: String::new(),
+                        })
+                    }
+                }
+            }
+            Action::CreatePlaylist(source, name, pick) => self.create_playlist(source, name, pick),
+            Action::EditPlaylist(playlist, edit) => self.edit_playlist(playlist, edit),
+            Action::DeletePlaylist(playlist) => self.delete_playlist(playlist),
+            Action::PlayPlaylist(playlist, intent) => self.request_playlist(&playlist, Some(intent)),
+            Action::Ask(dialog) => self.dialog = Some(dialog),
+            Action::StartDj(seed) => self.start_dj(seed),
+            Action::StopDj => {
+                if self.dj.take().is_some() {
+                    self.dj_generation += 1;
+                    self.notify("Auto DJ stopped".into(), false);
+                }
+            }
+        }
+    }
+
+    /// The queue as a list of tracks from one source: the playing track's.
+    fn resolve_queue(&mut self, pick: Pick) -> Pick {
+        let Pick::Queue = pick else { return pick };
+        let Some(source) = self
+            .snap
+            .current()
+            .or(self.snap.queue.first())
+            .map(|t| t.source.clone())
+        else {
+            return Pick::Tracks(Vec::new());
+        };
+        let tracks: Vec<Track> = self
+            .snap
+            .queue
+            .iter()
+            .filter(|t| t.source == source)
+            .cloned()
+            .collect();
+        if tracks.len() < self.snap.queue.len() {
+            self.notify(
+                "Only tracks from one source fit in a playlist; the others were left out.".into(),
+                false,
+            );
+        }
+        Pick::Tracks(tracks)
+    }
+
+    fn create_playlist(&mut self, source: String, name: String, pick: Pick) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(backend) = self.registry.get(&source) else {
+            self.notify("This source is not connected.".into(), true);
+            return;
+        };
+        let open = matches!(&pick, Pick::Tracks(t) if t.is_empty());
+        let note = format!("Created “{name}”");
+        self.run_op(move || {
+            let result = pick_tracks(&*backend, pick).and_then(|tracks| {
+                let playlist = backend.save_playlist(None, &name, &tracks)?;
+                Ok((playlist, tracks))
+            });
+            Job::PlaylistSaved {
+                source,
+                previous: None,
+                result,
+                note: Some(note),
+                open,
+            }
+        });
+    }
+
+    fn add_to_playlist(&mut self, playlist: Playlist, pick: Pick) {
+        let Some(backend) = self.registry.get(&playlist.source) else {
+            self.notify("This source is not connected.".into(), true);
+            return;
+        };
+        let source = playlist.source.clone();
+        self.run_op(move || {
+            let mut note = None;
+            let result = pick_tracks(&*backend, pick).and_then(|new| {
+                // Read fresh: the playlist may have changed on the server.
+                let mut tracks = backend.playlist_tracks(&playlist.id)?;
+                let present: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                let new: Vec<Track> = new
+                    .into_iter()
+                    .filter(|t| t.source == playlist.source && !present.contains(&t.id))
+                    .collect();
+                note = Some(if new.is_empty() {
+                    format!("Already in “{}”", playlist.name)
+                } else {
+                    format!(
+                        "{} {} added to “{}”",
+                        new.len(),
+                        plural(new.len(), "track"),
+                        playlist.name
+                    )
+                });
+                if new.is_empty() {
+                    return Ok((playlist.clone(), tracks));
+                }
+                tracks.extend(new);
+                let saved = backend.save_playlist(Some(&playlist.id), &playlist.name, &tracks)?;
+                Ok((saved, tracks))
+            });
+            Job::PlaylistSaved {
+                source,
+                previous: Some(playlist.id.clone()),
+                result,
+                note,
+                open: false,
+            }
+        });
+    }
+
+    fn edit_playlist(&mut self, playlist: Playlist, edit: Edit) {
+        let key = (playlist.source.clone(), playlist.id.clone());
+        let Some(Load::Ready(current)) = self.playlist_tracks.get(&key) else {
+            if let Edit::Rename(name) = edit {
+                // Renaming does not need the tracks loaded first.
+                return self.rename_unloaded(playlist, name);
+            }
+            return;
+        };
+        let mut tracks = current.as_ref().clone();
+        let mut name = playlist.name.clone();
+        match edit {
+            Edit::Rename(new) => {
+                let new = new.trim();
+                if new.is_empty() || new == name {
+                    return;
+                }
+                name = new.to_string();
+            }
+            Edit::Remove(i) => {
+                if i >= tracks.len() {
+                    return;
+                }
+                tracks.remove(i);
+            }
+            Edit::Move(from, to) => {
+                if from >= tracks.len() || from == to {
+                    return;
+                }
+                let t = tracks.remove(from);
+                tracks.insert(to.min(tracks.len()), t);
+            }
+        }
+        // Shown at once; the source catches up in the background.
+        self.playlist_tracks
+            .insert(key, Load::Ready(Arc::new(tracks.clone())));
+        let Some(backend) = self.registry.get(&playlist.source) else {
+            return;
+        };
+        let source = playlist.source.clone();
+        self.run_op(move || Job::PlaylistSaved {
+            result: backend
+                .save_playlist(Some(&playlist.id), &name, &tracks)
+                .map(|p| (p, tracks)),
+            source,
+            previous: Some(playlist.id.clone()),
+            note: None,
+            open: false,
+        });
+    }
+
+    fn rename_unloaded(&mut self, playlist: Playlist, name: String) {
+        let Some(backend) = self.registry.get(&playlist.source) else {
+            return;
+        };
+        let source = playlist.source.clone();
+        self.run_op(move || {
+            let result = backend.playlist_tracks(&playlist.id).and_then(|tracks| {
+                let saved = backend.save_playlist(Some(&playlist.id), name.trim(), &tracks)?;
+                Ok((saved, tracks))
+            });
+            Job::PlaylistSaved {
+                source,
+                previous: Some(playlist.id.clone()),
+                result,
+                note: None,
+                open: false,
+            }
+        });
+    }
+
+    fn delete_playlist(&mut self, playlist: Playlist) {
+        let Some(backend) = self.registry.get(&playlist.source) else {
+            return;
+        };
+        if self.view == View::Playlist(playlist.clone()) {
+            self.apply(Action::Back);
+        }
+        let (source, id, name) = (playlist.source, playlist.id, playlist.name);
+        self.run_op(move || Job::PlaylistDeleted {
+            result: backend.delete_playlist(&id),
+            source,
+            id,
+            name,
+        });
+    }
+
+    fn start_dj(&mut self, seed: Seed) {
+        let source = match &seed {
+            Seed::Track(t) => t.source.clone(),
+            _ => self.current_source().id.clone(),
+        };
+        self.dj_generation += 1;
+        self.notify(format!("Auto DJ: {}", seed.label()), false);
+        self.dj = Some(Dj {
+            seed,
+            source,
+            busy: false,
+            empty: 0,
+            history: VecDeque::new(),
+            relaxed: false,
+        });
+        self.request_mix(true, 12);
+    }
+
+    fn request_mix(&mut self, start: bool, count: usize) {
+        let generation = self.dj_generation;
+        let Some(dj) = &mut self.dj else { return };
+        let Some(backend) = self.registry.get(&dj.source) else {
+            self.dj = None;
+            return;
+        };
+        dj.busy = true;
+        // Recent tracks stay away; once the seed has nothing new left, only
+        // what is about to play or just played does.
+        let back = if dj.relaxed { 3 } else { 30 };
+        let from = self.snap.index.unwrap_or(0).saturating_sub(back);
+        let mut avoid: HashSet<String> = if dj.relaxed {
+            HashSet::new()
+        } else {
+            dj.history.iter().cloned().collect()
+        };
+        if !start {
+            avoid.extend(self.snap.queue.iter().skip(from).map(|t| t.id.clone()));
+        }
+        let seed = dj.seed.clone();
+        self.spawn(move || Job::Mix {
+            result: backend.mix(&seed, count, &avoid),
+            generation,
+            start,
+        });
+    }
+
+    /// Top the queue up before it runs out.
+    fn feed_dj(&mut self) {
+        let Some(dj) = &self.dj else { return };
+        if dj.busy {
+            return;
+        }
+        let left = match self.snap.index {
+            Some(i) => self.snap.queue.len().saturating_sub(i + 1),
+            None => 0,
+        };
+        let ended = self.snap.state == PlayState::Stopped && !self.snap.queue.is_empty();
+        if left < 3 || ended {
+            self.request_mix(false, 10);
         }
     }
 
@@ -657,6 +1187,8 @@ impl App {
                 }
                 Job::Scanned(count) => {
                     self.scan = None;
+                    self.songs.remove(LOCAL_SOURCE);
+                    self.playlist_tracks.retain(|(source, _), _| source != LOCAL_SOURCE);
                     // Album ids of rescanned files are stable; only the list
                     // and the covers of changed files need reloading.
                     self.tracks.retain(|(source, _), _| source != LOCAL_SOURCE);
@@ -692,6 +1224,178 @@ impl App {
                     };
                     self.lyrics.insert(key, value);
                 }
+                Job::Songs { source, result } => {
+                    // Arrived after the page was left: not needed any more.
+                    if source == LOCAL_SOURCE && self.view != View::Songs {
+                        continue;
+                    }
+                    self.song_order = None;
+                    self.songs.insert(
+                        source,
+                        match result {
+                            Ok(t) => Load::Ready(Arc::new(t)),
+                            Err(e) => Load::Failed(e),
+                        },
+                    );
+                }
+                Job::Playlists { source, result } => {
+                    let value = match result {
+                        Ok(list) => Load::Ready(Arc::new(list)),
+                        // A list that loaded before stays when a refresh fails.
+                        Err(e) => match self.playlists.remove(&source) {
+                            Some(Load::Ready(old)) => Load::Ready(old),
+                            _ => Load::Failed(e),
+                        },
+                    };
+                    self.playlists.insert(source, value);
+                }
+                Job::PlaylistTracks {
+                    source,
+                    id,
+                    result,
+                    intent,
+                } => match result {
+                    Ok(tracks) => {
+                        if let Some(intent) = intent {
+                            if tracks.is_empty() {
+                                self.notify("The playlist is empty.".into(), false);
+                            }
+                            self.queue_tracks(tracks.clone(), intent);
+                        }
+                        self.playlist_tracks
+                            .insert((source, id), Load::Ready(Arc::new(tracks)));
+                    }
+                    Err(e) => {
+                        if intent.is_some() {
+                            self.notify(format!("Could not load the playlist: {e}"), true);
+                        }
+                        self.playlist_tracks.insert((source, id), Load::Failed(e));
+                    }
+                },
+                Job::PlaylistSaved {
+                    source,
+                    previous,
+                    result,
+                    note,
+                    open,
+                } => self.playlist_saved(source, previous, result, note, open),
+                Job::PlaylistDeleted {
+                    source,
+                    id,
+                    name,
+                    result,
+                } => {
+                    match result {
+                        Ok(()) => {
+                            self.playlist_tracks.remove(&(source.clone(), id));
+                            self.notify(format!("Deleted “{name}”"), false);
+                        }
+                        Err(e) => self.notify(format!("Could not delete “{name}”: {e}"), true),
+                    }
+                    self.reload_playlists_of(&source);
+                }
+                Job::Mix {
+                    generation,
+                    start,
+                    result,
+                } => self.mixed(generation, start, result),
+            }
+        }
+    }
+
+    fn playlist_saved(
+        &mut self,
+        source: String,
+        previous: Option<String>,
+        result: Result<(Playlist, Vec<Track>), String>,
+        note: Option<String>,
+        open: bool,
+    ) {
+        match result {
+            Ok((playlist, tracks)) => {
+                if let Some(old) = &previous
+                    && *old != playlist.id
+                {
+                    self.playlist_tracks.remove(&(source.clone(), old.clone()));
+                }
+                self.playlist_tracks.insert(
+                    (source.clone(), playlist.id.clone()),
+                    Load::Ready(Arc::new(tracks)),
+                );
+                // The open page follows a rename.
+                if let View::Playlist(shown) = &self.view
+                    && shown.source == source
+                    && Some(&shown.id) == previous.as_ref()
+                {
+                    self.view = View::Playlist(playlist.clone());
+                }
+                if let Some(note) = note {
+                    self.notify(note, false);
+                }
+                if open {
+                    self.navigate(View::Playlist(playlist));
+                }
+            }
+            Err(e) => {
+                self.notify(format!("The playlist could not be saved: {e}"), true);
+                // Show what the source really has.
+                if let Some(id) = previous {
+                    self.playlist_tracks.remove(&(source.clone(), id.clone()));
+                    if let View::Playlist(p) = self.view.clone()
+                        && p.id == id
+                    {
+                        self.request_playlist(&p, None);
+                    }
+                }
+            }
+        }
+        self.reload_playlists_of(&source);
+    }
+
+    fn mixed(&mut self, generation: u64, start: bool, result: Result<Vec<Track>, String>) {
+        if generation != self.dj_generation {
+            return;
+        }
+        let Some(dj) = &mut self.dj else { return };
+        dj.busy = false;
+        match result {
+            Ok(tracks) if tracks.is_empty() => {
+                dj.empty += 1;
+                if !start && !dj.relaxed {
+                    dj.relaxed = true;
+                    dj.history.clear();
+                    dj.empty = 0;
+                } else if start || dj.empty >= 2 {
+                    let label = dj.seed.label();
+                    self.dj = None;
+                    self.notify(
+                        format!("The Auto DJ found nothing more for {label}."),
+                        false,
+                    );
+                }
+            }
+            Ok(tracks) => {
+                dj.empty = 0;
+                for t in &tracks {
+                    dj.history.push_back(t.id.clone());
+                }
+                while dj.history.len() > 400 {
+                    dj.history.pop_front();
+                }
+                if start {
+                    self.send(Command::SetQueue { tracks, start: 0 });
+                } else {
+                    let ended = self.snap.state == PlayState::Stopped;
+                    let at = self.snap.queue.len();
+                    self.send(Command::Append(tracks));
+                    if ended {
+                        self.send(Command::Jump(at));
+                    }
+                }
+            }
+            Err(e) => {
+                self.dj = None;
+                self.notify(format!("The Auto DJ stopped: {e}"), true);
             }
         }
     }
@@ -802,6 +1506,12 @@ impl App {
         self.registry.remove(id);
         self.covers.forget_source(id);
         self.tracks.retain(|(source, _), _| source != id);
+        self.playlist_tracks.retain(|(source, _), _| source != id);
+        self.playlists.remove(id);
+        self.songs.remove(id);
+        if self.dj.as_ref().is_some_and(|d| d.source == id) {
+            self.dj = None;
+        }
         if let Some(pos) = self.sources.iter().position(|s| s.id == id) {
             self.sources.remove(pos);
             if self.source >= pos {
@@ -1026,6 +1736,9 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
         let typing = ctx.memory(|m| m.focused().is_some());
         let mut actions = Vec::new();
         let mut close_details = false;
@@ -1190,7 +1903,19 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
                 app.navigate(View::Album(album));
             }
         } else {
+            if let Some(n) = view.strip_prefix("playlist:") {
+                let n: usize = n.parse().unwrap_or(0);
+                let source = app.current_source().id.clone();
+                if let Some(Load::Ready(list)) = app.playlists.get(&source)
+                    && let Some(p) = list.get(n).cloned()
+                {
+                    app.navigate(View::Playlist(p));
+                }
+            }
             app.view = match view.as_str() {
+                "songs" => View::Songs,
+                "dj" => View::AutoDj,
+                v if v.starts_with("playlist:") => app.view.clone(),
                 "artists" => View::Artists,
                 "nowplaying" => View::NowPlaying,
                 "settings" => View::Settings,
@@ -1211,6 +1936,32 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
         {
             app.apply(Action::PlayAlbum(album, Intent::Play));
         }
+    }
+    if let Ok(dj) = std::env::var("CANORA_DJ")
+        && app.dj.is_none()
+        && start.elapsed().as_secs_f32() > after * 0.3
+        && app.current_source().albums.ready().is_some()
+    {
+        let seed = match dj.split_once(':') {
+            Some(("genre", g)) => crate::mix::Seed::Genre(g.to_string()),
+            Some(("artist", a)) => crate::mix::Seed::Artist(a.to_string()),
+            _ => crate::mix::Seed::Everything,
+        };
+        // SAFETY: single-threaded debug aid; nothing reads it concurrently.
+        unsafe { std::env::remove_var("CANORA_DJ") };
+        app.apply(Action::StartDj(seed));
+    }
+    if let Ok(name) = std::env::var("CANORA_DIALOG")
+        && app.dialog.is_none()
+        && start.elapsed().as_secs_f32() > after * 0.6
+    {
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("CANORA_DIALOG") };
+        app.dialog = Some(Dialog::NewPlaylist {
+            source: app.current_source().id.clone(),
+            pick: Pick::Tracks(Vec::new()),
+            name,
+        });
     }
     if std::env::var("CANORA_DETAILS").is_ok() && app.details.is_none() {
         app.details = app.snap.current().cloned();
@@ -1256,6 +2007,15 @@ fn facets(albums: &[Album]) -> (Vec<(String, usize)>, Vec<u32>) {
     (genres, decades.into_iter().collect())
 }
 
+/// The tracks a pick stands for; an album is loaded from its source.
+fn pick_tracks(backend: &dyn crate::source::Backend, pick: Pick) -> Result<Vec<Track>, String> {
+    match pick {
+        Pick::Tracks(t) => Ok(t),
+        Pick::Album(a) => backend.album_tracks(&a.id),
+        Pick::Queue => Ok(Vec::new()),
+    }
+}
+
 pub fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         word.to_string()
@@ -1283,6 +2043,7 @@ impl eframe::App for App {
         if self.view == View::Search {
             self.update_search();
         }
+        self.feed_dj();
         if self.updater.wants_exit() {
             self.save_config();
             self.player.shutdown();
@@ -1315,6 +2076,7 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         views::frame(self, ui, &mut actions);
         views::details_window(self, &ctx);
+        lists::dialog(self, &ctx, &mut actions);
         for action in actions {
             self.apply(action);
         }

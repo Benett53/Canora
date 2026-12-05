@@ -4,11 +4,17 @@
 //! kept. The token travels in the `Authorization` header, never in a URL, so
 //! it does not end up in proxy or server logs.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 
 use crate::config::StreamQuality;
-use crate::model::{Album, LyricLine, Lyrics, Track};
+use crate::mix::{self, Rng, Seed};
+use crate::model::{Album, LyricLine, Lyrics, Playlist, Track, parse_date};
 use crate::source::{self, Backend, MediaInput, Result, StreamReader, encode};
+
+/// Fields a track needs for its details and the Auto DJ.
+const TRACK_FIELDS: &str = "MediaSources,Genres,ProviderIds,DateCreated";
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
@@ -48,6 +54,14 @@ struct Item {
     genres: Vec<String>,
     media_sources: Vec<MediaSource>,
     provider_ids: std::collections::HashMap<String, String>,
+    date_created: Option<String>,
+    media_type: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Created {
+    id: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -240,6 +254,59 @@ impl Jellyfin {
             year: item.production_year,
             cover,
             format: item.container,
+            added: item.date_created.as_deref().map_or(0, parse_date),
+        }
+    }
+
+    /// A request with a JSON body or none; errors are reported.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let url = format!("{}{path}", self.base);
+        let auth = auth_header(&self.device_id, Some(&self.token));
+        let result = match (method, body) {
+            ("DELETE", _) => self.agent.delete(&url).header("Authorization", &auth).call(),
+            (_, Some(body)) => self
+                .agent
+                .post(&url)
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/json")
+                .send(body.to_string().as_str()),
+            (_, None) => self
+                .agent
+                .post(&url)
+                .header("Authorization", &auth)
+                .send_empty(),
+        };
+        result.map_err(|e| match e {
+            ureq::Error::StatusCode(401) => {
+                "the login expired; sign in again in the settings".into()
+            }
+            ureq::Error::StatusCode(403) => "the server does not allow this change".into(),
+            other => source::describe(other),
+        })
+    }
+
+    fn random(&self, count: usize, filter: &str) -> Result<Vec<Track>> {
+        let items = self.items(&format!(
+            "IncludeItemTypes=Audio&SortBy=Random&Limit={}&Fields=Genres{filter}",
+            count.clamp(1, 500)
+        ))?;
+        Ok(items.items.into_iter().map(|i| self.track(i)).collect())
+    }
+
+    fn summary(&self, id: String, name: &str, tracks: &[Track]) -> Playlist {
+        Playlist {
+            id,
+            source: self.source.clone(),
+            name: name.to_string(),
+            track_count: tracks.len() as u32,
+            duration: tracks.iter().map(|t| t.duration).sum(),
+            cover: tracks.iter().find_map(|t| t.cover.clone()),
+            editable: true,
         }
     }
 }
@@ -358,6 +425,172 @@ impl Backend for Jellyfin {
                 "PositionTicks": (track.duration * TICKS_PER_SECOND) as u64,
             }),
         );
+    }
+    fn songs(&self) -> Result<Vec<Track>> {
+        const PAGE: usize = 1000;
+        let mut tracks = Vec::new();
+        loop {
+            let page = self.items(&format!(
+                "IncludeItemTypes=Audio&SortBy=SortName&SortOrder=Ascending\
+                 &Fields=Genres,DateCreated&StartIndex={}&Limit={PAGE}",
+                tracks.len()
+            ))?;
+            let count = page.items.len();
+            tracks.extend(page.items.into_iter().map(|i| self.track(i)));
+            if count < PAGE || tracks.len() >= page.total_record_count || tracks.len() > 1_000_000
+            {
+                break;
+            }
+        }
+        Ok(tracks)
+    }
+
+    fn playlists(&self) -> Result<Vec<Playlist>> {
+        let items = self.items("IncludeItemTypes=Playlist&SortBy=SortName&Fields=ChildCount")?;
+        Ok(items
+            .items
+            .into_iter()
+            .filter(|i| i.media_type.as_deref().is_none_or(|m| m == "Audio"))
+            .map(|i| Playlist {
+                cover: i.image_tags.contains_key("Primary").then(|| i.id.clone()),
+                id: i.id,
+                source: self.source.clone(),
+                name: i.name,
+                track_count: i.child_count,
+                duration: i.run_time_ticks as f64 / TICKS_PER_SECOND,
+                editable: true,
+            })
+            .collect())
+    }
+
+    fn playlist_tracks(&self, id: &str) -> Result<Vec<Track>> {
+        let items: Items = source::read_json(self.get(&format!(
+            "/Playlists/{}/Items?userId={}&Fields={TRACK_FIELDS}",
+            encode(id),
+            encode(&self.user_id)
+        ))?)?;
+        Ok(items.items.into_iter().map(|i| self.track(i)).collect())
+    }
+
+    fn save_playlist(&self, id: Option<&str>, name: &str, tracks: &[Track]) -> Result<Playlist> {
+        let ids: Vec<&str> = tracks
+            .iter()
+            .filter(|t| t.source == self.source)
+            .map(|t| t.id.as_str())
+            .collect();
+        let id = match id {
+            // Jellyfin 10.9 and later replace name and items in one go.
+            Some(id) => {
+                self.send(
+                    "POST",
+                    &format!("/Playlists/{}", encode(id)),
+                    Some(serde_json::json!({ "Name": name, "Ids": ids })),
+                )
+                .map_err(|e| {
+                    if e.contains("HTTP 405") || e == "not found on the server" {
+                        "changing playlists needs Jellyfin 10.9 or later".to_string()
+                    } else {
+                        e
+                    }
+                })?;
+                id.to_string()
+            }
+            None => {
+                let response = self.send(
+                    "POST",
+                    "/Playlists",
+                    Some(serde_json::json!({
+                        "Name": name,
+                        "Ids": ids,
+                        "UserId": self.user_id,
+                        "MediaType": "Audio",
+                    })),
+                )?;
+                let created: Created = source::read_json(response)?;
+                if created.id.is_empty() {
+                    return Err("the server did not create the playlist".into());
+                }
+                created.id
+            }
+        };
+        let kept: Vec<Track> = tracks
+            .iter()
+            .filter(|t| t.source == self.source)
+            .cloned()
+            .collect();
+        Ok(self.summary(id, name, &kept))
+    }
+
+    fn delete_playlist(&self, id: &str) -> Result<()> {
+        self.send("DELETE", &format!("/Items/{}", encode(id)), None)
+            .map(|_| ())
+    }
+
+    fn mix(&self, seed: &Seed, count: usize, avoid: &HashSet<String>) -> Result<Vec<Track>> {
+        let mut rng = Rng::new();
+        let want = count * 3;
+        let pick = |tracks: Vec<Track>, rng: &mut Rng| {
+            mix::choose_tracks(tracks, |_| 1.0, count, avoid, rng)
+        };
+        Ok(match seed {
+            Seed::Everything => pick(self.random(want, "")?, &mut rng),
+            Seed::Genre(g) => pick(
+                self.random(want, &format!("&Genres={}", encode(g)))?,
+                &mut rng,
+            ),
+            Seed::Decade(d) => {
+                let years: Vec<String> = (*d..d + 10).map(|y| y.to_string()).collect();
+                pick(
+                    self.random(want, &format!("&Years={}", years.join(",")))?,
+                    &mut rng,
+                )
+            }
+            Seed::Artist(name) => {
+                let mut tracks = self.random(want, &format!("&Artists={}", encode(name)))?;
+                if let Some(genre) = super::subsonic::main_genre(&tracks) {
+                    tracks.extend(
+                        self.random(want, &format!("&Genres={}", encode(&genre)))
+                            .unwrap_or_default(),
+                    );
+                }
+                let weight = |t: &Track| {
+                    if t.artist.to_lowercase().contains(&name.to_lowercase()) {
+                        3.0
+                    } else {
+                        1.0
+                    }
+                };
+                mix::choose_tracks(tracks, weight, count, avoid, &mut rng)
+            }
+            Seed::Track(seed) => {
+                let items: Items = source::read_json(self.get(&format!(
+                    "/Items/{}/InstantMix?userId={}&Limit={}&Fields=Genres",
+                    encode(&seed.id),
+                    encode(&self.user_id),
+                    count * 5
+                ))?)?;
+                let mut tracks: Vec<Track> =
+                    items.items.into_iter().map(|i| self.track(i)).collect();
+                let similar: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                if tracks.len() < count * 2 {
+                    let filter = seed
+                        .genre
+                        .as_ref()
+                        .map(|g| format!("&Genres={}", encode(g)))
+                        .unwrap_or_default();
+                    tracks.extend(self.random(want * 2, &filter)?);
+                }
+                let weight = |t: &Track| {
+                    let like = mix::like(seed, t);
+                    if similar.contains(&t.id) && t.id != seed.id {
+                        2.0 + like
+                    } else {
+                        like
+                    }
+                };
+                mix::choose_tracks(tracks, weight, count, avoid, &mut rng)
+            }
+        })
     }
 }
 

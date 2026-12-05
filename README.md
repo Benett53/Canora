@@ -9,6 +9,8 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | ![Now playing](docs/now-playing.png) | ![Album](docs/album.png) |
 | **Lyrics** | **Equalizer** |
 | ![Lyrics](docs/lyrics.png) | ![Equalizer](docs/equalizer.png) |
+| **Playlist** | **Auto DJ** |
+| ![Playlist](docs/playlist.png) | ![Auto DJ](docs/auto-dj.png) |
 
 ## Features
 
@@ -19,6 +21,9 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | Playback | Gapless, queue saved between sessions, shuffle, repeat, server-side transcoding (MP3 320/160 kbit/s), unplayable tracks are skipped |
 | Equalizer | 10 bands (31 Hz – 16 kHz), presets, soft clipping instead of distortion |
 | Lyrics | Synced and plain: `.lrc` files next to the music, lyrics tags, OpenSubsonic (Navidrome) and Jellyfin |
+| Playlists | Create, rename, reorder, delete; local playlists as `.m3u8`, server playlists on Subsonic and Jellyfin (10.9 or newer for editing) |
+| Songs | All tracks of a source, sorted by title, artist, album, year or date added, with a filter |
+| Auto DJ | Fills the queue from the whole library, a genre, a decade, an artist or a track; no repeats, artists spread out |
 | Search | Typo-tolerant, ignores accents; filter by genre and decade, browse by genre |
 | Details | Format, bit depth, sample rate, bitrate, genre, MusicBrainz recording id |
 | Desktop | MPRIS (media keys, Plasma widgets), single instance, `--toggle` / `--next` / `--previous` |

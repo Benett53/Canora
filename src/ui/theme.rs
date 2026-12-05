@@ -156,7 +156,7 @@ pub fn apply(ctx: &egui::Context, accent: Color32) {
         style.spacing.scroll.bar_width = 6.0;
         style.spacing.scroll.floating = true;
         style.spacing.menu_margin = egui::Margin::same(8);
-        style.animation_time = 0.08;
+        style.animation_time = if super::widgets::calm() { 0.0 } else { 0.16 };
         style.text_styles.insert(egui::TextStyle::Body, sans(14.0));
         style
             .text_styles

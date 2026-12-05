@@ -7,7 +7,7 @@
 use serde::Deserialize;
 
 use crate::config::StreamQuality;
-use crate::model::{Album, Track};
+use crate::model::{Album, LyricLine, Lyrics, Track};
 use crate::source::{self, Backend, MediaInput, Result, StreamReader, encode};
 
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
@@ -45,6 +45,63 @@ struct Item {
     container: Option<String>,
     image_tags: std::collections::HashMap<String, String>,
     album_primary_image_tag: Option<String>,
+    genres: Vec<String>,
+    media_sources: Vec<MediaSource>,
+    provider_ids: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct MediaSource {
+    bitrate: Option<u64>,
+    media_streams: Vec<MediaStream>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct MediaStream {
+    #[serde(rename = "Type")]
+    kind: String,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u32>,
+    channels: Option<u32>,
+    bit_rate: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct ApiLyrics {
+    lyrics: Vec<ApiLyricLine>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct ApiLyricLine {
+    text: String,
+    start: Option<u64>,
+}
+
+fn lyrics_from(api: ApiLyrics) -> Option<Lyrics> {
+    if api.lyrics.is_empty() {
+        return None;
+    }
+    if api.lyrics.iter().all(|l| l.start.is_none()) {
+        let text: Vec<&str> = api.lyrics.iter().map(|l| l.text.as_str()).collect();
+        return Lyrics::parse(&text.join("\n"));
+    }
+    let mut lines: Vec<LyricLine> = api
+        .lyrics
+        .into_iter()
+        .map(|l| LyricLine {
+            time: l.start.unwrap_or(0) as f64 / TICKS_PER_SECOND,
+            text: l.text.trim().to_string(),
+        })
+        .collect();
+    lines.sort_by(|a, b| a.time.total_cmp(&b.time));
+    Some(Lyrics {
+        lines,
+        synced: true,
+    })
 }
 
 #[derive(Deserialize)]
@@ -152,7 +209,25 @@ impl Jellyfin {
         } else {
             item.album_artist.clone()
         };
+        let source = item.media_sources.first();
+        let audio = source.and_then(|s| s.media_streams.iter().find(|m| m.kind == "Audio"));
+        let bitrate = audio
+            .and_then(|a| a.bit_rate)
+            .or_else(|| source.and_then(|s| s.bitrate))
+            .map_or(0, |b| (b / 1000) as u32);
+        let mbid = item
+            .provider_ids
+            .get("MusicBrainzTrack")
+            .or_else(|| item.provider_ids.get("MusicBrainzRecording"))
+            .filter(|m| crate::library::is_mbid(m))
+            .cloned();
         Track {
+            genre: item.genres.first().cloned(),
+            bitrate,
+            sample_rate: audio.and_then(|a| a.sample_rate).unwrap_or(0),
+            bit_depth: audio.and_then(|a| a.bit_depth).unwrap_or(0),
+            channels: audio.and_then(|a| a.channels).unwrap_or(0),
+            mbid,
             id: item.id,
             source: self.source.clone(),
             title: item.name,
@@ -176,7 +251,7 @@ impl Backend for Jellyfin {
         loop {
             let page = self.items(&format!(
                 "IncludeItemTypes=MusicAlbum&SortBy=SortName&SortOrder=Ascending\
-                 &Fields=ChildCount&StartIndex={}&Limit={PAGE}",
+                 &Fields=ChildCount,Genres&StartIndex={}&Limit={PAGE}",
                 albums.len()
             ))?;
             let count = page.items.len();
@@ -197,6 +272,7 @@ impl Backend for Jellyfin {
                     year: item.production_year,
                     track_count: item.child_count,
                     duration: item.run_time_ticks as f64 / TICKS_PER_SECOND,
+                    genre: item.genres.into_iter().next(),
                 }
             }));
             if count < PAGE || albums.len() >= page.total_record_count || albums.len() > 500_000 {
@@ -208,7 +284,8 @@ impl Backend for Jellyfin {
 
     fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
         let items = self.items(&format!(
-            "ParentId={}&IncludeItemTypes=Audio&SortBy=ParentIndexNumber,IndexNumber,SortName",
+            "ParentId={}&IncludeItemTypes=Audio&SortBy=ParentIndexNumber,IndexNumber,SortName\
+             &Fields=MediaSources,Genres,ProviderIds",
             encode(album_id)
         ))?;
         Ok(items.items.into_iter().map(|i| self.track(i)).collect())
@@ -216,7 +293,7 @@ impl Backend for Jellyfin {
 
     fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
         let items = self.items(&format!(
-            "searchTerm={}&IncludeItemTypes=Audio&Limit=100",
+            "searchTerm={}&IncludeItemTypes=Audio&Limit=100&Fields=Genres",
             encode(query)
         ))?;
         Ok(items.items.into_iter().map(|i| self.track(i)).collect())
@@ -263,6 +340,15 @@ impl Backend for Jellyfin {
         );
     }
 
+    fn lyrics(&self, track: &Track) -> Result<Option<Lyrics>> {
+        // Jellyfin 10.9 and later; a 404 means there are none.
+        match self.get(&format!("/Audio/{}/Lyrics", encode(&track.id))) {
+            Ok(response) => Ok(lyrics_from(source::read_json(response)?)),
+            Err(e) if e == "not found on the server" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn scrobble(&self, track: &Track) {
         // A stop at the end marks the item as played.
         self.post(
@@ -292,6 +378,29 @@ mod tests {
         assert_eq!(track.artist, "A, B");
         assert_eq!(track.cover.as_deref(), Some("al"));
         assert_eq!(track.format.as_deref(), Some("flac"));
+    }
+
+    #[test]
+    fn parses_media_details_and_lyrics() {
+        let json = r#"{"Items":[{"Name":"Song","Id":"abc","Genres":["Jazz"],
+            "ProviderIds":{"MusicBrainzTrack":"8f3471b5-7e6a-48da-86a9-c1c07a0f47ae"},
+            "MediaSources":[{"Bitrate":900000,"MediaStreams":[{"Type":"Audio",
+            "SampleRate":96000,"BitDepth":24,"Channels":2,"BitRate":2304000}]}]}]}"#;
+        let items: Items = serde_json::from_str(json).unwrap();
+        let api = Jellyfin::new("j", "http://x", "u", "t", "d");
+        let track = api.track(items.items.into_iter().next().unwrap());
+        assert_eq!(track.bitrate, 2304);
+        assert_eq!(track.sample_rate, 96000);
+        assert_eq!(track.genre.as_deref(), Some("Jazz"));
+        assert!(track.mbid.is_some());
+
+        let json = r#"{"Lyrics":[{"Text":"b","Start":20000000},{"Text":"a","Start":10000000}]}"#;
+        let lyrics = lyrics_from(serde_json::from_str(json).unwrap()).unwrap();
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].text, "a");
+        assert_eq!(lyrics.lines[0].time, 1.0);
+        let plain = lyrics_from(serde_json::from_str(r#"{"Lyrics":[{"Text":"x"}]}"#).unwrap());
+        assert!(!plain.unwrap().synced);
     }
 
     #[test]

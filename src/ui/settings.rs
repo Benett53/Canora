@@ -1,12 +1,15 @@
 //! Settings: music folders, servers, playback and updates.
 
-use egui::{Align, Layout, RichText, Ui};
+use egui::{
+    Align, Align2, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
+};
 
 use super::icons::Icon;
 use super::theme::{self, DIM, FAINT, TEXT};
 use super::widgets::{self, PillStyle};
 use super::{Action, App, Load};
 use crate::config::{ServerKind, StreamQuality};
+use crate::eq::{BANDS, PRESETS, RANGE};
 use crate::player::Command;
 use crate::{secrets, update};
 
@@ -56,10 +59,19 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             .color(TEXT),
     );
     ui.add_space(18.0);
-    egui::ScrollArea::vertical()
+    #[allow(unused_mut)]
+    let mut area = egui::ScrollArea::vertical()
         .id_salt("settings")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .auto_shrink([false, false]);
+    // Development aid for screenshots of the lower cards.
+    #[cfg(debug_assertions)]
+    if let Some(y) = std::env::var("CANORA_SCROLL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        area = area.vertical_scroll_offset(y);
+    }
+    area.show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(760.0));
 
             // Folders.
@@ -251,6 +263,70 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
             });
 
+            // Equaliser.
+            let eq_on = app.config.eq_enabled;
+            card(ui, "Equalizer", "Ten bands, applied to everything that plays. Drag a point; double-click resets it.", |ui| {
+                ui.horizontal(|ui| {
+                    if widgets::chip(ui, if eq_on { "On" } else { "Off" }, eq_on, accent).clicked() {
+                        app.set_eq_enabled(!eq_on);
+                    }
+                    ui.add_space(10.0);
+                    for (name, gains) in PRESETS {
+                        let active = app.config.eq_gains.iter().zip(gains).all(|(a, b)| (a - b).abs() < 0.01);
+                        if widgets::chip(ui, name, active && eq_on, accent).clicked() {
+                            app.set_eq_gains(*gains);
+                            if !eq_on {
+                                app.set_eq_enabled(true);
+                            }
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                if let Some((band, db)) = eq_graph(ui, app.config.eq_gains, eq_on, accent) {
+                    app.set_eq_gain(band, db);
+                    if !eq_on {
+                        app.set_eq_enabled(true);
+                    }
+                }
+            });
+
+            // Appearance.
+            card(ui, "Appearance", "", |ui| {
+                ui.label(RichText::new("Accent colour").font(theme::sans(12.5)).color(DIM));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let from_cover = app.config.accent_from_cover;
+                    if widgets::chip(ui, "From the cover", from_cover, accent).clicked() {
+                        app.set_accent_mode(true, None);
+                    }
+                    ui.add_space(8.0);
+                    for rgb in SWATCHES {
+                        let selected = !from_cover && app.config.accent == rgb;
+                        let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        if widgets::swatch(ui, color, selected).clicked() {
+                            app.set_accent_mode(false, Some(rgb));
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let mut custom = app.config.accent;
+                    let picker = egui::widgets::color_picker::color_edit_button_srgb(ui, &mut custom)
+                        .on_hover_text("Any colour");
+                    if picker.changed() {
+                        app.set_accent_mode(false, Some(custom));
+                    }
+                });
+                ui.label(
+                    RichText::new("From the cover, the window takes on the colour of the record that is playing.")
+                        .font(theme::sans(12.0))
+                        .color(FAINT),
+                );
+                ui.add_space(10.0);
+                let mut calm = app.config.reduce_motion;
+                if ui.checkbox(&mut calm, "Reduce motion").changed() {
+                    app.set_calm(calm);
+                }
+            });
+
             // Updates.
             card(ui, "About", &format!("Canora {}", update::CURRENT_VERSION), |ui| {
                 let mut auto = app.config.check_updates;
@@ -312,7 +388,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("Keys: Space play/pause · ← → seek · Ctrl+← → previous/next · Ctrl+F search · Alt+← back. Media keys work through MPRIS.")
+                    RichText::new("Keys: Space play/pause · ← → seek · Ctrl+← → previous/next · Ctrl+F search · L lyrics · Alt+← back. Media keys work through MPRIS.")
                         .font(theme::sans(12.0))
                         .color(FAINT),
                 );
@@ -328,4 +404,213 @@ fn expand_home(path: &str) -> std::path::PathBuf {
         }
         None => std::path::PathBuf::from(path),
     }
+}
+
+/// Accent colours on offer besides the cover's own.
+const SWATCHES: [[u8; 3]; 8] = [
+    [0xD9, 0xA5, 0x5B],
+    [0xE0, 0x7A, 0x5F],
+    [0xD4, 0x6A, 0x8C],
+    [0x9B, 0x7F, 0xE0],
+    [0x5B, 0x9B, 0xD9],
+    [0x4F, 0xB3, 0xA9],
+    [0x8C, 0xBF, 0x6A],
+    [0xC9, 0xB7, 0x9C],
+];
+
+/// The equaliser as a curve through ten points. Returns a band and its new
+/// gain while the user drags.
+fn eq_graph(ui: &mut Ui, gains: [f32; 10], enabled: bool, accent: Color32) -> Option<(usize, f32)> {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 200.0), Sense::click_and_drag());
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + 40.0, rect.top() + 14.0),
+        pos2(rect.right() - 10.0, rect.bottom() - 26.0),
+    );
+    let ctx = ui.ctx().clone();
+    let id = response.id;
+    let zero = plot.center().y;
+    let half = plot.height() / 2.0;
+    let x_of = |i: usize| plot.left() + (i as f32 + 0.5) * plot.width() / BANDS.len() as f32;
+    let y_of = |db: f32| zero - db / RANGE * half;
+    let band_at = |x: f32| {
+        (((x - plot.left()) / plot.width() * BANDS.len() as f32).floor() as isize)
+            .clamp(0, BANDS.len() as isize - 1) as usize
+    };
+
+    // Points glide to new values, so a preset change is visible as motion.
+    let shown: Vec<f32> = gains
+        .iter()
+        .enumerate()
+        .map(|(i, g)| widgets::follow(&ctx, id.with(("band", i)), *g, 14.0))
+        .collect();
+
+    let mut change = None;
+    let pointer = response.interact_pointer_pos().or(response.hover_pos());
+    let active_id = id.with("active");
+    if response.drag_started()
+        && let Some(p) = pointer
+    {
+        ctx.data_mut(|d| d.insert_temp(active_id, band_at(p.x)));
+    }
+    let active: Option<usize> = if response.dragged() || response.drag_started() {
+        ctx.data(|d| d.get_temp(active_id))
+    } else {
+        None
+    };
+    if let (Some(band), Some(p)) = (active, pointer) {
+        let db = ((zero - p.y) / half * RANGE).clamp(-RANGE, RANGE);
+        let db = if db.abs() < 0.4 {
+            0.0
+        } else {
+            (db * 2.0).round() / 2.0
+        };
+        if (db - gains[band]).abs() > 0.01 {
+            change = Some((band, db));
+        }
+    }
+    if response.double_clicked()
+        && let Some(p) = pointer
+    {
+        change = Some((band_at(p.x), 0.0));
+    }
+    if response.hovered()
+        && active.is_none()
+        && let Some(p) = pointer
+    {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.5 {
+            let band = band_at(p.x);
+            let db = (gains[band] + scroll.signum() * 0.5).clamp(-RANGE, RANGE);
+            change = Some((band, db));
+        }
+    }
+    let hovered_band = pointer
+        .filter(|p| plot.expand(12.0).contains(*p))
+        .map(|p| band_at(p.x));
+
+    let painter = ui.painter();
+    // Grid.
+    for db in [-12.0f32, -6.0, 0.0, 6.0, 12.0] {
+        let y = y_of(db);
+        let strong = db == 0.0;
+        painter.hline(
+            plot.x_range(),
+            y,
+            Stroke::new(1.0, theme::white(if strong { 26 } else { 10 })),
+        );
+        painter.text(
+            pos2(rect.left() + 30.0, y),
+            Align2::RIGHT_CENTER,
+            if db > 0.0 {
+                format!("+{db:.0}")
+            } else {
+                format!("{db:.0}")
+            },
+            theme::mono(10.0),
+            FAINT,
+        );
+    }
+    for (i, freq) in BANDS.iter().enumerate() {
+        let x = x_of(i);
+        painter.vline(x, plot.y_range(), Stroke::new(1.0, theme::white(8)));
+        let label = if *freq >= 1000.0 {
+            format!("{}k", freq / 1000.0)
+        } else {
+            format!("{freq}")
+        };
+        painter.text(
+            pos2(x, plot.bottom() + 14.0),
+            Align2::CENTER_CENTER,
+            label,
+            theme::mono(10.5),
+            if hovered_band == Some(i) { TEXT } else { FAINT },
+        );
+    }
+
+    // Curve through the points (Catmull-Rom), with a soft fill to 0 dB.
+    let on = widgets::anim(&ctx, id.with("on"), enabled, 0.25);
+    let line_color = theme::mix(theme::mix(DIM, FAINT, 0.4), accent, on);
+    let points: Vec<egui::Pos2> = (0..BANDS.len())
+        .map(|i| pos2(x_of(i), y_of(shown[i])))
+        .collect();
+    let mut curve = vec![pos2(plot.left(), points[0].y)];
+    for i in 0..points.len() - 1 {
+        let p0 = points[i.saturating_sub(1)];
+        let p1 = points[i];
+        let p2 = points[i + 1];
+        let p3 = points[(i + 2).min(points.len() - 1)];
+        for step in 0..12 {
+            let t = step as f32 / 12.0;
+            let (t2, t3) = (t * t, t * t * t);
+            let f = |a: f32, b: f32, c: f32, d: f32| {
+                0.5 * (2.0 * b
+                    + (-a + c) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                    + (-a + 3.0 * b - 3.0 * c + d) * t3)
+            };
+            curve.push(pos2(f(p0.x, p1.x, p2.x, p3.x), f(p0.y, p1.y, p2.y, p3.y)));
+        }
+    }
+    curve.push(*points.last().expect("ten bands"));
+    curve.push(pos2(plot.right(), points[points.len() - 1].y));
+    let mut mesh = egui::epaint::Mesh::default();
+    let fill = line_color.gamma_multiply(0.16);
+    for pair in curve.windows(2) {
+        let base = mesh.vertices.len() as u32;
+        for pos in [
+            pair[0],
+            pair[1],
+            pos2(pair[1].x, zero),
+            pos2(pair[0].x, zero),
+        ] {
+            mesh.colored_vertex(pos, fill);
+        }
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    painter.add(mesh);
+    painter.add(egui::Shape::line(curve, Stroke::new(2.0, line_color)));
+
+    for (i, p) in points.iter().enumerate() {
+        let near = widgets::anim(
+            &ctx,
+            id.with(("knob", i)),
+            active == Some(i) || (active.is_none() && hovered_band == Some(i)),
+            0.14,
+        );
+        let r = 5.0 + 2.5 * near;
+        painter.circle(*p, r, theme::BASE, Stroke::new(2.0, line_color));
+        if near > 0.05 {
+            let value = gains[i];
+            let text = if value > 0.0 {
+                format!("+{value:.1} dB")
+            } else {
+                format!("{value:.1} dB")
+            };
+            let galley = painter.layout_no_wrap(text, theme::mono(11.0), Color32::PLACEHOLDER);
+            let size = galley.size() + vec2(12.0, 6.0);
+            let above = p.y - 14.0 - size.y / 2.0 > plot.top() - 10.0;
+            let center = if above {
+                pos2(p.x, p.y - 22.0)
+            } else {
+                pos2(p.x, p.y + 22.0)
+            };
+            let label = Rect::from_center_size(center, size);
+            painter.rect_filled(
+                label,
+                CornerRadius::same(6),
+                Color32::from_rgb(0x26, 0x23, 0x20).gamma_multiply(near),
+            );
+            painter.galley(
+                label.min + vec2(6.0, 3.0),
+                galley,
+                TEXT.gamma_multiply(near),
+            );
+        }
+    }
+    if response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    change
 }

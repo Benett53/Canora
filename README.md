@@ -7,6 +7,8 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | Now playing | Album |
 |---|---|
 | ![Now playing](docs/now-playing.png) | ![Album](docs/album.png) |
+| **Lyrics** | **Equalizer** |
+| ![Lyrics](docs/lyrics.png) | ![Equalizer](docs/equalizer.png) |
 
 ## Features
 
@@ -14,12 +16,16 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 |---|---|
 | Sources | Local folders, Subsonic API (Navidrome, Gonic, Airsonic, Ampache, LMS), Jellyfin |
 | Formats | FLAC, MP3, AAC/M4A, ALAC, Ogg Vorbis, WAV, AIFF |
-| Playback | Gapless, queue saved between sessions, shuffle, repeat, server-side transcoding (MP3 320/160 kbit/s) |
+| Playback | Gapless, queue saved between sessions, shuffle, repeat, server-side transcoding (MP3 320/160 kbit/s), unplayable tracks are skipped |
+| Equalizer | 10 bands (31 Hz – 16 kHz), presets, soft clipping instead of distortion |
+| Lyrics | Synced and plain: `.lrc` files next to the music, lyrics tags, OpenSubsonic (Navidrome) and Jellyfin |
+| Search | Typo-tolerant, ignores accents; filter by genre and decade, browse by genre |
+| Details | Format, bit depth, sample rate, bitrate, genre, MusicBrainz recording id |
 | Desktop | MPRIS (media keys, Plasma widgets), single instance, `--toggle` / `--next` / `--previous` |
 | Library | Parallel, incremental scan; covers from tags or folder images, cached on disk |
 | Servers | Play counts / scrobbling, track search on the server |
 
-The window takes its background and accent colour from the cover of the playing track.
+The window takes its background and accent colour from the cover of the playing track; a fixed accent colour can be chosen instead. Transitions are animated and can be reduced in the settings.
 
 ## Install
 
@@ -47,7 +53,7 @@ Requires glibc 2.35 or newer, Vulkan or OpenGL, and PipeWire or PulseAudio (thro
 
 ## Keys
 
-Space play/pause · ← → seek 10 s · Ctrl+← → previous/next · Ctrl+F search · Alt+← back
+Space play/pause · ← → seek 10 s · Ctrl+← → previous/next · Ctrl+F search · L lyrics · Alt+← back · Esc close
 
 ## Build
 

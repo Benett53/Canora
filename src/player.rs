@@ -21,7 +21,8 @@ use souvlaki::{
 
 use crate::config::{self, Repeat, StreamQuality};
 use crate::covers;
-use crate::model::Track;
+use crate::eq::{EqShared, Equalizer};
+use crate::model::{Track, audio_line};
 use crate::source::{ReadSeek, Registry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,6 +32,38 @@ pub enum PlayState {
     Loading,
     Playing,
     Paused,
+}
+
+/// What the output is actually playing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamInfo {
+    pub format: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bit_depth: u32,
+    pub bitrate: u32,
+    /// The server converted the file.
+    pub transcoded: bool,
+}
+
+impl StreamInfo {
+    pub fn line(&self) -> String {
+        let mut line = audio_line(
+            self.format.as_deref(),
+            self.bit_depth,
+            self.sample_rate,
+            self.bitrate,
+        );
+        if self.channels == 1 {
+            line.push_str(" · mono");
+        } else if self.channels > 2 {
+            line.push_str(&format!(" · {} ch", self.channels));
+        }
+        if self.transcoded {
+            line.push_str(" · converted");
+        }
+        line
+    }
 }
 
 #[derive(Clone, Default)]
@@ -52,6 +85,7 @@ pub struct Snapshot {
     pub quit: bool,
     /// The player thread saved the queue and stopped.
     pub stopped: bool,
+    pub stream: Option<StreamInfo>,
 }
 
 impl Snapshot {
@@ -97,6 +131,7 @@ pub enum Command {
 pub struct Loaded {
     decoder: Decoder<Box<dyn ReadSeek>>,
     duration: f64,
+    info: StreamInfo,
 }
 
 #[cfg(test)]
@@ -140,6 +175,7 @@ pub struct Options {
     pub repeat: Repeat,
     pub quality: StreamQuality,
     pub scrobble: bool,
+    pub eq: Arc<EqShared>,
 }
 
 /// Start the playback thread. `wake` asks the UI for a new frame.
@@ -195,7 +231,11 @@ struct Preload {
     ready: bool,
     stale: bool,
     duration: f64,
+    info: Option<StreamInfo>,
 }
+
+/// Unplayable tracks in a row that are skipped before playback stops.
+const MAX_SKIPS: u32 = 5;
 
 struct Controller {
     _sink: rodio::MixerDeviceSink,
@@ -226,6 +266,10 @@ struct Controller {
     repeat: Repeat,
     quality: StreamQuality,
     scrobble: bool,
+    eq: Arc<EqShared>,
+    stream: Option<StreamInfo>,
+    /// Tracks that failed to open since the last one that played.
+    failures: u32,
     errors: u64,
     raise: u64,
     rng: u64,
@@ -283,6 +327,9 @@ impl Controller {
             repeat: options.repeat,
             quality: options.quality,
             scrobble: options.scrobble,
+            eq: options.eq,
+            stream: None,
+            failures: 0,
             errors: 0,
             raise: 0,
             rng: seed | 1,
@@ -582,6 +629,7 @@ impl Controller {
         self.generation += 1;
         self.player.clear();
         self.preload = None;
+        self.stream = None;
         self.state = PlayState::Stopped;
         self.index = None;
         self.duration = 0.0;
@@ -687,6 +735,7 @@ impl Controller {
                 self.generation += 1;
                 self.player.clear();
                 self.preload = None;
+                self.stream = None;
                 self.state = PlayState::Stopped;
                 self.resume_at = None;
                 if !self.queue.is_empty() {
@@ -713,6 +762,7 @@ impl Controller {
         self.resume_at = None;
         self.duration = track.duration;
         self.scrobbled = false;
+        self.stream = None;
         self.publish(true);
         self.update_metadata();
         self.open(track, self.generation, false);
@@ -744,7 +794,9 @@ impl Controller {
                 Ok(loaded) => {
                     p.ready = true;
                     p.duration = loaded.duration;
-                    self.player.append(loaded.decoder);
+                    p.info = Some(loaded.info);
+                    self.player
+                        .append(Equalizer::new(loaded.decoder, self.eq.clone()));
                 }
                 Err(_) => {
                     // Tried again the normal way when the track comes up.
@@ -763,7 +815,9 @@ impl Controller {
                     self.duration = loaded.duration;
                 }
                 let autoplay = self.autoplay;
-                self.player.append(loaded.decoder);
+                self.stream = Some(loaded.info);
+                self.player
+                    .append(Equalizer::new(loaded.decoder, self.eq.clone()));
                 if let Some(at) = self.resume_at.take() {
                     let _ = self.player.try_seek(Duration::from_secs_f64(at));
                 }
@@ -779,6 +833,18 @@ impl Controller {
             Err(e) => {
                 self.state = PlayState::Stopped;
                 let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
+                self.failures += 1;
+                // Keep the music going past a broken file or a track the
+                // server cannot deliver, but not forever.
+                let next = self.next_index().filter(|&n| Some(n) != self.index);
+                if self.autoplay
+                    && self.failures < MAX_SKIPS
+                    && let Some(next) = next
+                {
+                    self.error(format!("Skipped \u{201c}{title}\u{201d}: {e}"));
+                    self.load(next, true);
+                    return;
+                }
                 self.error(format!("Cannot play \u{201c}{title}\u{201d}: {e}"));
                 self.update_playback();
             }
@@ -789,6 +855,7 @@ impl Controller {
     /// A track became the current one in the output.
     fn started(&mut self) {
         self.scrobbled = false;
+        self.failures = 0;
         self.update_metadata();
         if let Some(track) = self.current().cloned() {
             self.fetch_cover(&track);
@@ -834,6 +901,7 @@ impl Controller {
                 return;
             }
             self.index = Some(p.index);
+            self.stream = p.info;
             if p.duration > 0.0 {
                 self.duration = p.duration;
             } else if let Some(t) = self.current() {
@@ -880,6 +948,7 @@ impl Controller {
                 ready: false,
                 stale: false,
                 duration: 0.0,
+                info: None,
             });
             self.open(track, self.generation, true);
         }
@@ -916,6 +985,9 @@ impl Controller {
             s.shuffle = self.shuffle;
             s.repeat = self.repeat;
             s.raise = self.raise;
+            if s.stream != self.stream {
+                s.stream = self.stream.clone();
+            }
         }
         if wake {
             (self.wake)();
@@ -978,6 +1050,10 @@ pub(crate) fn open_track(
         .get(&track.source)
         .ok_or("its source is not connected")?;
     let input = backend.open(track, quality)?;
+    let byte_len = input.len;
+    let format = input.hint.clone().or_else(|| track.format.clone());
+    // Local files are never converted; servers convert when asked to.
+    let transcoded = track.source != crate::model::LOCAL_SOURCE && quality.bitrate().is_some();
     let mut builder = Decoder::builder()
         .with_data(input.reader)
         .with_seekable(true)
@@ -988,15 +1064,42 @@ pub(crate) fn open_track(
     if let Some(hint) = &input.hint {
         builder = builder.with_hint(hint);
     }
-    let decoder = builder
-        .build()
-        .map_err(|e| format!("unsupported format ({e})"))?;
+    let decoder = builder.build().map_err(|e| {
+        let detail = e.to_string();
+        if detail.to_lowercase().contains("unsupported") || detail.contains("probe") {
+            "the file is damaged or not in a format Canora can play".to_string()
+        } else {
+            format!("the file could not be read ({detail})")
+        }
+    })?;
     let duration = decoder
         .total_duration()
         .map(|d| d.as_secs_f64())
         .filter(|d| *d > 0.0)
         .unwrap_or(track.duration);
-    Ok(Loaded { decoder, duration })
+    let bitrate = if transcoded {
+        quality.bitrate().unwrap_or(0)
+    } else if track.bitrate > 0 {
+        track.bitrate
+    } else {
+        match byte_len {
+            Some(len) if duration > 1.0 => (len as f64 * 8.0 / duration / 1000.0).round() as u32,
+            _ => 0,
+        }
+    };
+    let info = StreamInfo {
+        format,
+        sample_rate: decoder.sample_rate().get(),
+        channels: u32::from(decoder.channels().get()),
+        bit_depth: if transcoded { 0 } else { track.bit_depth },
+        bitrate,
+        transcoded,
+    };
+    Ok(Loaded {
+        decoder,
+        duration,
+        info,
+    })
 }
 
 fn start_media_controls(tx: Sender<Command>) -> Option<MediaControls> {
@@ -1017,6 +1120,19 @@ fn start_media_controls(tx: Sender<Command>) -> Option<MediaControls> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_info_reads_well() {
+        let info = StreamInfo {
+            format: Some("mp3".into()),
+            sample_rate: 44100,
+            channels: 1,
+            bit_depth: 0,
+            bitrate: 320,
+            transcoded: true,
+        };
+        assert_eq!(info.line(), "MP3 · 44.1 kHz · 320 kbps · mono · converted");
+    }
 
     #[test]
     fn volume_curve_is_monotonic() {

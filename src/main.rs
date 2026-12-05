@@ -2,6 +2,7 @@
 
 mod config;
 mod covers;
+mod eq;
 mod instance;
 mod library;
 mod model;
@@ -127,6 +128,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let wake = move || ctx.request_repaint();
+            let eq = eq::EqShared::new(config.eq_enabled, config.eq_gains);
             let player = player::spawn(
                 registry.clone(),
                 player::Options {
@@ -135,13 +137,14 @@ fn main() -> eframe::Result<()> {
                     repeat: config.repeat,
                     quality: config.quality,
                     scrobble: config.scrobble,
+                    eq: eq.clone(),
                 },
                 wake.clone(),
             );
             let (tx, rx) = std::sync::mpsc::channel();
             instance::serve(listener, player.clone(), tx, wake);
             Ok(Box::new(ui::App::new(
-                cc, config, registry, local, player, rx,
+                cc, config, registry, local, player, eq, rx,
             )))
         }),
     )

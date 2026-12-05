@@ -1,6 +1,7 @@
 //! Drawing: the room, the sidebar, the player bar and the pages.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::{
     Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
@@ -45,23 +46,23 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         )
         .show(ui, |ui| sidebar(app, ui, actions));
 
-    if app.queue_open {
-        egui::Panel::right("queue")
-            .exact_size(QUEUE)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::black(70))
-                    .inner_margin(egui::Margin {
-                        left: 18,
-                        right: 12,
-                        top: 24,
-                        bottom: 8,
-                    }),
-            )
-            .show(ui, |ui| queue_panel(app, ui, actions));
-    }
+    // The queue slides in from the right.
+    let mut open = app.queue_open;
+    egui::Panel::right("queue")
+        .exact_size(QUEUE)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::black(70))
+                .inner_margin(egui::Margin {
+                    left: 18,
+                    right: 12,
+                    top: 24,
+                    bottom: 8,
+                }),
+        )
+        .show_collapsible(ui, &mut open, |ui| queue_panel(app, ui, actions));
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
@@ -70,47 +71,77 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             top: 26,
             bottom: 0,
         }))
-        .show(ui, |ui| match app.view.clone() {
-            View::Albums => albums_page(app, ui, actions),
-            View::Artists => artists_page(app, ui, actions),
-            View::Artist(name) => artist_page(app, ui, &name, actions),
-            View::Album(album) => album_page(app, ui, &album, actions),
-            View::Search => search_page(app, ui, actions),
-            View::NowPlaying => now_playing(app, ui, actions),
-            View::Settings => super::settings::page(app, ui, actions),
+        .show(ui, |ui| {
+            // A new page fades in and settles from slightly below.
+            let t = widgets::since(ui.ctx(), app.view_since, 0.28);
+            if t < 1.0 {
+                ui.multiply_opacity(0.15 + 0.85 * t);
+                ui.add_space(12.0 * (1.0 - t));
+            }
+            match app.view.clone() {
+                View::Albums => albums_page(app, ui, actions),
+                View::Artists => artists_page(app, ui, actions),
+                View::Artist(name) => artist_page(app, ui, &name, actions),
+                View::Album(album) => album_page(app, ui, &album, actions),
+                View::Search => search_page(app, ui, actions),
+                View::NowPlaying => now_playing(app, ui, actions),
+                View::Settings => super::settings::page(app, ui, actions),
+            }
         });
 }
 
 /// The record's colours fill the room: a blurred cover behind everything,
 /// darkened towards the bottom so text stays legible.
 fn backdrop(app: &mut App, ui: &Ui) {
-    let ctx = ui.ctx();
+    let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::background());
     painter.rect_filled(screen, 0.0, theme::BASE);
     let track = app.snap.current().cloned();
-    if let Some(track) = track
-        && let Some(ambience) = app.covers.ambience(&track.source, track.cover.as_deref())
-    {
-        let aspect = screen.width() / screen.height().max(1.0);
-        let uv = if aspect > 1.0 {
-            let h = 1.0 / aspect;
-            Rect::from_min_max(pos2(0.0, 0.5 - h / 2.0), pos2(1.0, 0.5 + h / 2.0))
-        } else {
-            let w = aspect;
-            Rect::from_min_max(pos2(0.5 - w / 2.0, 0.0), pos2(0.5 + w / 2.0, 1.0))
-        };
-        let strength = if app.view == View::NowPlaying {
-            150
-        } else {
-            92
-        };
-        painter.image(
-            ambience.backdrop.id(),
-            screen,
-            uv,
-            Color32::from_gray(strength),
-        );
+    let current = track.and_then(|t| {
+        app.covers
+            .ambience(&t.source, t.cover.as_deref())
+            .map(|a| a.backdrop.clone())
+    });
+    // A new record cross-fades the room instead of switching it.
+    if current.as_ref().map(|t| t.id()) != app.backdrop.as_ref().map(|t| t.id()) {
+        if let Some(old) = app.backdrop.take() {
+            app.backdrop_prev = Some((old, Instant::now()));
+        }
+        app.backdrop = current;
+    }
+    let fade_in = app
+        .backdrop_prev
+        .as_ref()
+        .map_or(1.0, |(_, since)| widgets::since(&ctx, *since, 0.9));
+    if fade_in >= 1.0 {
+        app.backdrop_prev = None;
+    }
+    let target = if app.view == View::NowPlaying {
+        150.0
+    } else {
+        92.0
+    };
+    let strength = widgets::follow(&ctx, egui::Id::new("backdrop-strength"), target, 5.0);
+    let aspect = screen.width() / screen.height().max(1.0);
+    let uv = if aspect > 1.0 {
+        let h = 1.0 / aspect;
+        Rect::from_min_max(pos2(0.0, 0.5 - h / 2.0), pos2(1.0, 0.5 + h / 2.0))
+    } else {
+        let w = aspect;
+        Rect::from_min_max(pos2(0.5 - w / 2.0, 0.0), pos2(0.5 + w / 2.0, 1.0))
+    };
+    let tint = |alpha: f32| Color32::from_gray(strength.round() as u8).gamma_multiply(alpha);
+    let mut any = false;
+    if let Some((old, _)) = &app.backdrop_prev {
+        painter.image(old.id(), screen, uv, tint(1.0 - fade_in));
+        any = true;
+    }
+    if let Some(now) = &app.backdrop {
+        painter.image(now.id(), screen, uv, tint(fade_in));
+        any = true;
+    }
+    if any {
         widgets::vertical_gradient(
             &painter,
             screen,
@@ -178,6 +209,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let albums_on = app.view == View::Albums || matches!(app.view, View::Album(_));
     if widgets::nav_item(
         ui,
+        "pages",
         Icon::Albums,
         "Albums",
         album_count.as_deref(),
@@ -192,6 +224,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let artists_on = matches!(app.view, View::Artists | View::Artist(_));
     if widgets::nav_item(
         ui,
+        "pages",
         Icon::Artists,
         "Artists",
         artist_count.as_deref(),
@@ -205,6 +238,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     if widgets::nav_item(
         ui,
+        "pages",
         Icon::Disc,
         "Now playing",
         None,
@@ -240,8 +274,16 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     }
                     _ => None,
                 };
-                let response =
-                    widgets::nav_item(ui, icon, &source.name, None, i == app.source, accent, dot);
+                let response = widgets::nav_item(
+                    ui,
+                    "sources",
+                    icon,
+                    &source.name,
+                    None,
+                    i == app.source,
+                    accent,
+                    dot,
+                );
                 let response = match &source.albums {
                     Load::Failed(e) => response.on_hover_text(e.as_str()),
                     _ => response,
@@ -257,6 +299,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         let dot = update.then_some(accent);
         if widgets::nav_item(
             ui,
+            "pages",
             Icon::Settings,
             "Settings",
             None,
@@ -291,17 +334,27 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         pos2(full.left() + 330.0, full.bottom()),
     );
     if let Some(track) = &track {
+        // A new track slides in from the left.
+        let enter = widgets::since(ui.ctx(), app.track_since, 0.4);
         let cover_rect =
             Rect::from_min_size(pos2(left.left(), left.center().y - 30.0), Vec2::splat(60.0));
+        let hover = widgets::anim(
+            ui.ctx(),
+            ui.id().with("bar-cover-hover"),
+            ui.rect_contains_pointer(cover_rect),
+            0.16,
+        );
+        let shown = cover_rect.expand(2.0 * hover);
         let tex = app.covers.get(&track.source, track.cover.as_deref(), false);
-        widgets::cover(ui, cover_rect, tex, &track.album, 6.0);
+        widgets::cover(ui, shown, tex, &track.album, 6.0);
         let click = ui.interact(cover_rect, ui.id().with("bar-cover"), Sense::click());
         if click.on_hover_text("Now playing").clicked() {
             actions.push(Action::Navigate(View::NowPlaying));
         }
-        let x = cover_rect.right() + 14.0;
+        let x = cover_rect.right() + 14.0 - 10.0 * (1.0 - enter);
         let width = left.right() - x - 8.0;
-        let painter = ui.painter();
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity(enter);
         let title = painter.layout_job(theme::line_job(
             &track.title,
             theme::medium(14.5),
@@ -316,6 +369,7 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ));
         let top = left.center().y - (title.size().y + artist.size().y + 3.0) / 2.0;
         let artist_pos = pos2(x, top + title.size().y + 3.0);
+        let painter = &painter;
         let artist_rect = Rect::from_min_size(artist_pos, artist.size());
         painter.galley(pos2(x, top), title, TEXT);
         painter.galley(artist_pos, artist, DIM);
@@ -723,35 +777,41 @@ fn album_card(
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(size));
-    let hovered = response.hovered();
+    let base = Rect::from_min_size(rect.min, Vec2::splat(size));
+    let disc_home =
+        Rect::from_center_size(base.right_bottom() - vec2(30.0, 30.0), Vec2::splat(42.0));
+    let play = ui.interact(disc_home, response.id.with("play"), Sense::click());
+    let hovered = response.hovered() || play.hovered();
+    let ctx = ui.ctx().clone();
+    // On hover the cover lifts a little and its play button rises into view.
+    let lift = widgets::anim(&ctx, response.id.with("lift"), hovered, 0.2);
+    let cover_rect = base.translate(vec2(0.0, -4.0 * lift));
     let tex = covers.get(&album.source, album.cover.as_deref(), false);
-    if hovered {
-        widgets::shadow(ui.painter(), cover_rect, 8.0, 150);
+    if lift > 0.0 {
+        widgets::shadow(ui.painter(), cover_rect, 8.0, (160.0 * lift) as u8);
     }
     widgets::cover(ui, cover_rect, tex, &album.title, 8.0);
-    let disc = Rect::from_center_size(
-        cover_rect.right_bottom() - vec2(30.0, 30.0),
-        Vec2::splat(42.0),
-    );
-    let play = ui.interact(disc, response.id.with("play"), Sense::click());
-    if hovered || play.hovered() {
-        ui.painter()
-            .rect_filled(cover_rect, CornerRadius::same(8), theme::black(36));
-        let fill = if play.hovered() {
-            theme::mix(accent, Color32::WHITE, 0.12)
-        } else {
-            accent
-        };
-        widgets::shadow(ui.painter(), disc, 21.0, 120);
-        ui.painter().circle_filled(disc.center(), 21.0, fill);
+    if lift > 0.0 {
+        ui.painter().rect_filled(
+            cover_rect,
+            CornerRadius::same(8),
+            theme::black((40.0 * lift) as u8),
+        );
+        let over = widgets::anim(&ctx, response.id.with("over"), play.hovered(), 0.14);
+        let disc = disc_home.translate(vec2(0.0, 8.0 * (1.0 - lift) - 4.0 * lift));
+        let radius = 21.0 * (0.8 + 0.2 * lift) * (1.0 + 0.06 * over);
+        let fill = theme::mix(accent, Color32::WHITE, 0.12 * over).gamma_multiply(lift);
+        widgets::shadow(ui.painter(), disc, 21.0, (120.0 * lift) as u8);
+        ui.painter().circle_filled(disc.center(), radius, fill);
         icons::paint(
             ui.painter(),
-            disc.shrink(13.0).translate(vec2(1.5, 0.0)),
+            Rect::from_center_size(disc.center(), Vec2::splat(radius * 2.0 - 26.0))
+                .translate(vec2(1.5, 0.0)),
             Icon::Play,
-            theme::on(accent),
+            theme::on(accent).gamma_multiply(lift),
         );
     }
+    let cover_rect = base;
     if play.clicked() {
         action = Some(Action::PlayAlbum(album.clone(), Intent::Play));
     } else if response.clicked() {
@@ -988,11 +1048,23 @@ fn track_row(
             .snap
             .current()
             .is_some_and(|c| c.id == track.id && c.source == track.source);
+        let playing = current && app.snap.state == PlayState::Playing;
+        let hover = widgets::anim(
+            ui.ctx(),
+            response.id.with("hover"),
+            response.hovered(),
+            0.14,
+        );
         let painter = ui.painter();
-        if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(8), theme::white(9));
-        } else if current {
+        if current {
             painter.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(0.08));
+        }
+        if hover > 0.0 {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(8),
+                theme::white(9).gamma_multiply(hover),
+            );
         }
         let mut x = rect.left() + 12.0;
         if show_album {
@@ -1003,11 +1075,11 @@ fn track_row(
         } else {
             let number_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(28.0, height));
             if current {
-                icons::paint(
-                    ui.painter(),
-                    Rect::from_center_size(number_rect.center(), Vec2::splat(15.0)),
-                    Icon::Bars,
+                widgets::playing_bars(
+                    ui,
+                    Rect::from_center_size(number_rect.center(), Vec2::splat(13.0)),
                     accent,
+                    playing,
                 );
             } else if response.hovered() {
                 icons::paint(
@@ -1087,6 +1159,10 @@ fn track_row(
         ui.separator();
         if ui.button("Go to artist").clicked() {
             action = Some(Action::Navigate(View::Artist(track.artist.clone())));
+            ui.close();
+        }
+        if ui.button("Details").clicked() {
+            action = Some(Action::Details(track.clone()));
             ui.close();
         }
     });
@@ -1250,7 +1326,7 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
 // --- Search ---------------------------------------------------------------------------
 
 fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let query = app.query.trim().to_lowercase();
+    let query = app.query.trim().to_string();
     let source_name = app.current_source().name.clone();
     header(
         app,
@@ -1260,44 +1336,74 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         actions,
         |_| {},
     );
-    if query.is_empty() {
-        empty(
-            ui,
-            "Find something to play",
-            "Type a title, an artist or an album in the search field.",
-        );
+    let accent = app.accent;
+    search_filters(app, ui);
+    ui.add_space(16.0);
+
+    if query.is_empty() && !app.search.filtered() {
+        let genres = app.current_source().genres.clone();
+        if genres.is_empty() {
+            empty(
+                ui,
+                "Find something to play",
+                "Type a title, an artist or an album. Small typos are fine.",
+            );
+            return;
+        }
+        widgets::caps(ui, "Browse by genre", FAINT);
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("genres")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
+                    for (genre, count) in genres.iter().take(80) {
+                        let label = format!("{genre}  {count}");
+                        if widgets::chip(ui, &label, false, accent).clicked() {
+                            app.search.genre = Some(genre.clone());
+                        }
+                    }
+                });
+            });
         return;
     }
-    let accent = app.accent;
-    let albums: Vec<Album> = app
-        .current_source()
-        .albums
-        .ready()
-        .map(|all| {
-            all.iter()
-                .filter(|a| a.matches(&query))
-                .take(60)
+
+    let (albums, artists) = app.found(&query.to_lowercase());
+    if query.is_empty() {
+        // Only filters: every matching album, as a full grid.
+        if albums.is_empty() {
+            empty(ui, "Nothing here", "No album matches these filters.");
+            return;
+        }
+        widgets::caps(
+            ui,
+            &format!("{} {}", albums.len(), plural(albums.len(), "album")),
+            FAINT,
+        );
+        ui.add_space(8.0);
+        album_grid(ui, &mut app.covers, accent, &albums, "filtered", actions);
+        return;
+    }
+
+    let tracks: Option<Vec<Track>> = match &app.search.tracks {
+        Load::Ready(t) => Some(
+            t.iter()
+                .filter(|t| app.search.keeps(t.genre.as_deref(), t.year))
                 .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let artists: Vec<Artist> = app
-        .current_source()
-        .artists
-        .iter()
-        .filter(|a| crate::model::contains_folded(&a.name, &query))
-        .take(16)
-        .cloned()
-        .collect();
+                .collect(),
+        ),
+        _ => None,
+    };
     egui::ScrollArea::vertical()
         .id_salt("search")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if !artists.is_empty() {
+            if !artists.is_empty() && !app.search.filtered() {
                 widgets::caps(ui, "Artists", FAINT);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    for artist in &artists {
+                    for artist in artists.iter() {
                         if widgets::chip(ui, &artist.name, false, accent).clicked() {
                             actions.push(Action::Navigate(View::Artist(artist.name.clone())));
                         }
@@ -1327,19 +1433,18 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             }
             widgets::caps(ui, "Tracks", FAINT);
             ui.add_space(6.0);
-            match &app.search.tracks {
-                Load::Ready(tracks) if tracks.is_empty() => {
+            match (&app.search.tracks, tracks) {
+                (_, Some(tracks)) if tracks.is_empty() => {
                     ui.label(egui::RichText::new("No tracks match.").color(DIM));
                 }
-                Load::Ready(tracks) => {
-                    let tracks = tracks.clone();
+                (_, Some(tracks)) => {
                     for (i, track) in tracks.iter().enumerate() {
                         if let Some(a) = track_row(app, ui, track, "", true, true, &tracks, i) {
                             actions.push(a);
                         }
                     }
                 }
-                Load::Failed(e) => {
+                (Load::Failed(e), None) => {
                     ui.label(
                         egui::RichText::new(format!("Search failed: {e}")).color(theme::DANGER),
                     );
@@ -1352,6 +1457,53 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         });
 }
 
+/// Genre and decade filters above the results.
+fn search_filters(app: &mut App, ui: &mut Ui) {
+    let accent = app.accent;
+    let genres = app.current_source().genres.clone();
+    let decades = app.current_source().decades.clone();
+    if genres.is_empty() && decades.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+        if !genres.is_empty() {
+            let label = app
+                .search
+                .genre
+                .clone()
+                .unwrap_or_else(|| "Any genre".into());
+            egui::ComboBox::from_id_salt("genre-filter")
+                .selected_text(egui::RichText::new(label).font(theme::sans(12.5)))
+                .height(360.0)
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut app.search.genre, None, "Any genre");
+                    for (genre, count) in genres.iter() {
+                        ui.selectable_value(
+                            &mut app.search.genre,
+                            Some(genre.clone()),
+                            format!("{genre}  ({count})"),
+                        );
+                    }
+                });
+            ui.add_space(10.0);
+        }
+        if !decades.is_empty() {
+            if widgets::chip(ui, "Any time", app.search.decade.is_none(), accent).clicked() {
+                app.search.decade = None;
+            }
+            for &decade in decades.iter() {
+                let label = format!("{decade}s");
+                let on = app.search.decade == Some(decade);
+                if widgets::chip(ui, &label, on, accent).clicked() {
+                    app.search.decade = if on { None } else { Some(decade) };
+                }
+            }
+        }
+    });
+}
+
 // --- Now playing ---------------------------------------------------------------------
 
 fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -1362,22 +1514,71 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     };
     let area = ui.available_rect_before_wrap().shrink2(vec2(0.0, 10.0));
+    let lyrics_mode = app.config.show_lyrics;
+    let share = if lyrics_mode { 0.38 } else { 0.46 };
     let size = (area.height() - 30.0)
-        .min(area.width() * 0.46)
+        .min(area.width() * share)
         .clamp(180.0, 600.0);
-    let cover = Rect::from_min_size(
+    let slot = Rect::from_min_size(
         pos2(area.left(), area.center().y - size / 2.0),
         Vec2::splat(size),
+    );
+    let ctx = ui.ctx().clone();
+    // The record steps back a little while paused, and a new one arrives
+    // with a short rise.
+    let playing = matches!(snap.state, PlayState::Playing | PlayState::Loading);
+    let presence = widgets::anim(&ctx, egui::Id::new("np-playing"), playing, 0.45);
+    let enter = widgets::since(&ctx, app.track_since, 0.5);
+    let scale = (0.93 + 0.07 * presence) * (0.97 + 0.03 * enter);
+    let cover = Rect::from_center_size(
+        slot.center() + vec2(0.0, 10.0 * (1.0 - enter)),
+        slot.size() * scale,
     );
     let tex = app
         .covers
         .get(&track.source, track.cover.as_deref(), true)
         .or_else(|| app.covers.get(&track.source, track.cover.as_deref(), false));
-    widgets::shadow(ui.painter(), cover, 12.0, 200);
-    widgets::cover(ui, cover, tex, &track.album, 12.0);
+    widgets::shadow(ui.painter(), cover, 12.0, (110.0 + 90.0 * presence) as u8);
+    {
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(cover));
+        ui.multiply_opacity(0.4 + 0.6 * enter);
+        widgets::cover(&ui, cover, tex, &track.album, 12.0);
+    }
 
-    let x = cover.right() + 52.0;
-    let info = Rect::from_min_max(pos2(x, area.top()), pos2(area.right(), area.bottom()));
+    // Lyrics and details, top right.
+    let tools = Rect::from_min_size(
+        pos2(area.right() - 84.0, area.top() - 6.0),
+        vec2(84.0, 38.0),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(tools)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            if widgets::icon_button(ui, Icon::Info, 34.0, DIM, "Details").clicked() {
+                actions.push(Action::Details(track.clone()));
+            }
+            if widgets::toggle_icon(ui, Icon::Lyrics, 34.0, lyrics_mode, accent, "Lyrics (L)")
+                .clicked()
+            {
+                actions.push(Action::ToggleLyrics);
+            }
+        },
+    );
+
+    let x = slot.right() + 52.0;
+    // Lyrics start at the top, next to the buttons; the regular column is
+    // centred and passes below them.
+    let right = if lyrics_mode {
+        area.right() - 90.0
+    } else {
+        area.right()
+    };
+    let info = Rect::from_min_max(pos2(x, area.top()), pos2(right, area.bottom()));
+    if lyrics_mode {
+        lyrics_column(app, ui, info, &track, actions);
+        return;
+    }
     ui.scope_builder(UiBuilder::new().max_rect(info), |ui| {
         let width = ui.available_width().min(640.0);
         ui.set_max_width(width);
@@ -1424,6 +1625,20 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 .truncate()
                 .sense(Sense::click()),
         );
+        if let Some(stream) = &snap.stream {
+            let line = stream.line();
+            if !line.is_empty() {
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(line)
+                            .font(theme::mono(11.5))
+                            .color(FAINT),
+                    )
+                    .truncate(),
+                );
+            }
+        }
         if album_label.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -1437,7 +1652,7 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         {
             actions.push(Action::Navigate(View::Album(album)));
         }
-        ui.add_space(30.0);
+        ui.add_space(24.0);
 
         let (bar_rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
         let bar_rect = bar_rect.shrink2(vec2(50.0, 0.0));
@@ -1445,7 +1660,7 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.add_space(18.0);
 
         ui.horizontal(|ui| {
-            ui.add_space((width - 320.0) / 2.0);
+            ui.add_space(((width - 320.0) / 2.0).max(0.0));
             ui.spacing_mut().item_spacing.x = 16.0;
             if widgets::toggle_icon(ui, Icon::Shuffle, 38.0, snap.shuffle, accent, "Shuffle")
                 .clicked()
@@ -1476,6 +1691,7 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.add_space(34.0);
 
         let index = snap.index.unwrap_or(0);
+        let ctx = ui.ctx().clone();
         // As many as fit below the controls, at most five.
         let fit = ((ui.available_height() - 40.0) / 34.0)
             .floor()
@@ -1491,16 +1707,24 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         if !upcoming.is_empty() {
             widgets::caps(ui, "Up next", FAINT);
             ui.add_space(6.0);
-            for (i, t) in upcoming {
+            // The list moves up when the queue advances.
+            let shift = widgets::since(&ctx, app.track_since, 0.45);
+            for (n, (i, t)) in upcoming.into_iter().enumerate() {
                 let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
-                if response.hovered() {
+                let hover =
+                    widgets::anim(&ctx, response.id.with("hover"), response.hovered(), 0.14);
+                if hover > 0.0 {
                     ui.painter().rect_filled(
                         rect.expand2(vec2(6.0, 1.0)),
                         CornerRadius::same(6),
-                        theme::white(9),
+                        theme::white(9).gamma_multiply(hover),
                     );
                 }
-                let painter = ui.painter();
+                let mut painter = ui.painter().clone();
+                let delay = (shift * 1.6 - n as f32 * 0.15).clamp(0.0, 1.0);
+                painter.multiply_opacity(delay);
+                let rect = rect.translate(vec2(0.0, 8.0 * (1.0 - delay)));
+                let painter = &painter;
                 let line = painter.layout_job(theme::line_job(
                     &t.title,
                     theme::sans(13.5),
@@ -1540,6 +1764,375 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             }
         }
     });
+}
+
+// --- Lyrics ------------------------------------------------------------------------------
+
+fn lyrics_column(app: &mut App, ui: &mut Ui, info: Rect, track: &Track, actions: &mut Vec<Action>) {
+    let accent = app.accent;
+    let position = app.snap.position;
+    let load = app.current_lyrics().map(|l| match l {
+        Load::Ready(Some(l)) => Ok(Some(l.clone())),
+        Load::Ready(None) => Ok(None),
+        Load::Failed(e) => Err(e.clone()),
+        _ => Ok(Some(Arc::new(crate::model::Lyrics {
+            lines: Vec::new(),
+            synced: false,
+        }))),
+    });
+    let loading = matches!(&load, Some(Ok(Some(l))) if l.lines.is_empty());
+    ui.scope_builder(UiBuilder::new().max_rect(info), |ui| {
+        let width = ui.available_width().min(640.0);
+        ui.set_max_width(width);
+        ui.add_space(8.0);
+        let label = match &load {
+            Some(Ok(Some(l))) if l.synced => "Lyrics",
+            Some(Ok(Some(l))) if !l.lines.is_empty() => "Lyrics · not timed",
+            _ => "Lyrics",
+        };
+        widgets::caps(ui, label, theme::mix(accent, TEXT, 0.3));
+        ui.add_space(8.0);
+        let title = ui.painter().layout_job(theme::line_job(
+            &track.title,
+            theme::serif(32.0),
+            TEXT,
+            width,
+        ));
+        let (rect, _) = ui.allocate_exact_size(title.size(), Sense::hover());
+        ui.painter().galley(rect.min, title, TEXT);
+        ui.label(
+            egui::RichText::new(&track.artist)
+                .font(theme::medium(15.0))
+                .color(theme::mix(accent, TEXT, 0.45)),
+        );
+        ui.add_space(18.0);
+        let area = Rect::from_min_max(
+            ui.cursor().min,
+            pos2(ui.cursor().min.x + width, info.bottom()),
+        );
+        match load {
+            None => {}
+            Some(Err(e)) => {
+                ui.label(
+                    egui::RichText::new(format!("Could not load lyrics: {e}")).color(theme::DANGER),
+                );
+            }
+            Some(Ok(None)) => {
+                ui.add_space(20.0);
+                ui.label(
+                    egui::RichText::new("No lyrics for this track")
+                        .font(theme::serif(24.0))
+                        .color(DIM),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Canora reads .lrc files next to the music, lyrics in the tags, \
+                         and lyrics the server provides.",
+                    )
+                    .font(theme::sans(13.0))
+                    .color(FAINT),
+                );
+            }
+            Some(Ok(Some(_))) if loading => {
+                ui.spinner();
+            }
+            Some(Ok(Some(lyrics))) if lyrics.synced => {
+                synced_lyrics(ui, area, &lyrics, position, accent, actions);
+            }
+            Some(Ok(Some(lyrics))) => {
+                egui::ScrollArea::vertical()
+                    .id_salt(("plain-lyrics", &track.id))
+                    .max_height(area.height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for line in &lyrics.lines {
+                            if line.text.is_empty() {
+                                ui.add_space(12.0);
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(&line.text)
+                                        .font(theme::medium(18.0))
+                                        .color(theme::mix(DIM, TEXT, 0.6)),
+                                );
+                            }
+                        }
+                        ui.add_space(40.0);
+                    });
+            }
+        }
+    });
+}
+
+/// Timed lyrics: the sung line stays at the same height, lit; the others
+/// glide past and fade towards the edges. A click on a line seeks there.
+fn synced_lyrics(
+    ui: &mut Ui,
+    area: Rect,
+    lyrics: &crate::model::Lyrics,
+    position: f64,
+    accent: Color32,
+    actions: &mut Vec<Action>,
+) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new("synced-lyrics");
+    let font = theme::medium(24.0);
+    let gap = 16.0;
+    let painter = ui.painter().with_clip_rect(area);
+    // Lines a bit early read better than lines late.
+    let current = lyrics.current(position + 0.2);
+    let galleys: Vec<_> = lyrics
+        .lines
+        .iter()
+        .map(|l| {
+            let text = if l.text.is_empty() {
+                "♪"
+            } else {
+                l.text.as_str()
+            };
+            painter.layout_job(theme::block_job(
+                text,
+                font.clone(),
+                Color32::PLACEHOLDER,
+                area.width(),
+                4,
+            ))
+        })
+        .collect();
+    let mut tops = Vec::with_capacity(galleys.len());
+    let mut y = 0.0;
+    for g in &galleys {
+        tops.push(y);
+        y += g.size().y + gap;
+    }
+    let anchor = area.height() * 0.36;
+    let focus = current.unwrap_or(0);
+    let target = tops.get(focus).copied().unwrap_or(0.0)
+        + galleys.get(focus).map_or(0.0, |g| g.size().y / 2.0)
+        - anchor;
+    let offset = widgets::follow(&ctx, id.with("offset"), target, 7.0);
+    let response = ui.allocate_rect(area, Sense::click());
+    let pointer = response.hover_pos();
+    for (i, galley) in galleys.into_iter().enumerate() {
+        let top = area.top() + tops[i] - offset;
+        let h = galley.size().y;
+        if top + h < area.top() || top > area.bottom() {
+            continue;
+        }
+        let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), h));
+        let lit = widgets::anim(&ctx, id.with(("line", i)), Some(i) == current, 0.35);
+        let hovered = pointer.is_some_and(|p| rect.expand2(vec2(0.0, gap / 2.0)).contains(p));
+        // Fade out towards both edges of the area.
+        let edge = ((top - area.top()) / 70.0)
+            .min((area.bottom() - top - h) / 90.0)
+            .clamp(0.0, 1.0);
+        let past = current.is_some_and(|c| i < c);
+        let rest = if past { 0.28 } else { 0.4 };
+        let strength = (rest + (1.0 - rest) * lit).max(if hovered { 0.7 } else { 0.0 });
+        let color = theme::mix(TEXT, theme::mix(accent, TEXT, 0.75), lit * 0.35)
+            .gamma_multiply(strength * edge);
+        painter.galley(rect.min + vec2(6.0 * lit, 0.0), galley, color);
+        if hovered && response.clicked() {
+            actions.push(Action::Player(Command::Seek(lyrics.lines[i].time)));
+        }
+    }
+    if response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+// --- Details -----------------------------------------------------------------------------
+
+/// Everything known about a track, in a small window.
+pub fn details_window(app: &mut App, ctx: &egui::Context) {
+    let Some(track) = app.details.clone() else {
+        return;
+    };
+    let mut open = true;
+    let source_name = app
+        .sources
+        .iter()
+        .find(|s| s.id == track.source)
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let playing_this = app
+        .snap
+        .current()
+        .is_some_and(|c| c.id == track.id && c.source == track.source);
+    let stream = if playing_this {
+        app.snap.stream.clone()
+    } else {
+        None
+    };
+    egui::Window::new("Details")
+        .id(egui::Id::new("track-details"))
+        .title_bar(false)
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .inner_margin(egui::Margin::symmetric(24, 20))
+                .corner_radius(14),
+        )
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -30.0))
+        .default_width(460.0)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&track.title)
+                            .font(theme::serif(28.0))
+                            .color(TEXT),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Close, 30.0, DIM, "Close").clicked() {
+                        open = false;
+                    }
+                });
+            });
+            ui.label(
+                egui::RichText::new(format!("{} · {}", track.artist, track.album))
+                    .font(theme::sans(13.0))
+                    .color(DIM),
+            );
+            ui.add_space(12.0);
+            let mut rows: Vec<(&str, String)> = Vec::new();
+            if track.track_no > 0 {
+                let mut n = track.track_no.to_string();
+                if track.disc_no > 1 {
+                    n = format!("{n} (disc {})", track.disc_no);
+                }
+                rows.push(("Track", n));
+            }
+            if track.year > 0 {
+                rows.push(("Year", track.year.to_string()));
+            }
+            if let Some(g) = &track.genre {
+                rows.push(("Genre", g.clone()));
+            }
+            if track.duration > 0.0 {
+                rows.push(("Length", format_time(track.duration)));
+            }
+            let file = track.quality();
+            if !file.is_empty() {
+                rows.push(("File", file));
+            }
+            if track.channels > 0 {
+                let ch = match track.channels {
+                    1 => "mono".to_string(),
+                    2 => "stereo".to_string(),
+                    n => format!("{n} channels"),
+                };
+                rows.push(("Channels", ch));
+            }
+            if let Some(stream) = &stream {
+                let line = stream.line();
+                if Some(&line) != rows.iter().find(|r| r.0 == "File").map(|r| &r.1) {
+                    rows.push(("Playing as", line));
+                }
+            }
+            rows.push(("Source", source_name.clone()));
+            egui::Grid::new("details-grid")
+                .num_columns(2)
+                .spacing(vec2(18.0, 8.0))
+                .show(ui, |ui| {
+                    for (label, value) in rows {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .font(theme::sans(12.5))
+                                .color(FAINT),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(value)
+                                    .font(theme::sans(13.5))
+                                    .color(TEXT),
+                            )
+                            .wrap(),
+                        );
+                        ui.end_row();
+                    }
+                    if let Some(mbid) = &track.mbid {
+                        ui.label(
+                            egui::RichText::new("MusicBrainz")
+                                .font(theme::sans(12.5))
+                                .color(FAINT),
+                        );
+                        let link = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(mbid)
+                                        .font(theme::mono(12.0))
+                                        .color(theme::mix(app.accent, TEXT, 0.35)),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("Open on musicbrainz.org");
+                        if link.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if link.clicked() && crate::library::is_mbid(mbid) {
+                            open_external(&format!("https://musicbrainz.org/recording/{mbid}"));
+                        }
+                        ui.end_row();
+                    }
+                    if track.source == crate::model::LOCAL_SOURCE {
+                        ui.label(
+                            egui::RichText::new("Path")
+                                .font(theme::sans(12.5))
+                                .color(FAINT),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&track.id)
+                                    .font(theme::mono(11.5))
+                                    .color(DIM),
+                            )
+                            .wrap(),
+                        );
+                        ui.end_row();
+                    }
+                });
+            if track.source == crate::model::LOCAL_SOURCE {
+                ui.add_space(12.0);
+                let folder = std::path::Path::new(&track.id)
+                    .parent()
+                    .map(|p| p.to_path_buf());
+                if let Some(folder) = folder
+                    && widgets::pill(
+                        ui,
+                        "Open folder",
+                        Some(Icon::Folder),
+                        PillStyle::Ghost,
+                        app.accent,
+                    )
+                    .clicked()
+                {
+                    open_external(&folder.to_string_lossy());
+                }
+            }
+        });
+    if !open {
+        app.details = None;
+    }
+}
+
+/// Hand a web address or folder to the desktop.
+fn open_external(target: &str) {
+    let child = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        // Reaped in the background so no zombie is left behind.
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 // --- Queue ------------------------------------------------------------------------------
@@ -1590,11 +2183,22 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 let width = ui.available_width() - 6.0;
                 let (rect, response) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
                 let current = snap.index == Some(i);
+                let hover = widgets::anim(
+                    ui.ctx(),
+                    response.id.with("hover"),
+                    response.hovered(),
+                    0.14,
+                );
                 let painter = ui.painter();
                 if current {
                     painter.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(0.12));
-                } else if response.hovered() {
-                    painter.rect_filled(rect, CornerRadius::same(8), theme::white(9));
+                }
+                if hover > 0.0 {
+                    painter.rect_filled(
+                        rect,
+                        CornerRadius::same(8),
+                        theme::white(9).gamma_multiply(hover),
+                    );
                 }
                 let cover = Rect::from_min_size(
                     pos2(rect.left() + 6.0, rect.center().y - 19.0),
@@ -1642,7 +2246,12 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     }
                     icons::paint(ui.painter(), remove.shrink(7.0), Icon::Close, DIM);
                 } else if current {
-                    icons::paint(ui.painter(), remove.shrink(6.0), Icon::Bars, accent);
+                    widgets::playing_bars(
+                        ui,
+                        remove.shrink(7.0),
+                        accent,
+                        snap.state == PlayState::Playing,
+                    );
                 }
                 if remove_response.clicked() {
                     actions.push(Action::Player(Command::Remove(i)));

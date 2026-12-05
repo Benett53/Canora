@@ -1,12 +1,13 @@
 [package]
 name = "canora"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Music player for Linux: local files, Navidrome/Subsonic and Jellyfin"
 license = "MIT"
 repository = "https://github.com/Benett53/Canora"
 
 [dependencies]
+libc = "0.2"
 eframe = { version = "0.36.2", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = "0.36.2"
 egui-wgpu = "0.36"

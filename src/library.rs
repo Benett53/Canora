@@ -16,7 +16,7 @@ use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, StreamQuality, fnv};
-use crate::model::{Album, LOCAL_SOURCE, Track, sort_key};
+use crate::model::{Album, LOCAL_SOURCE, Lyrics, Matcher, Track, sort_key};
 use crate::source::{Backend, MediaInput, Result};
 
 /// Formats the decoder plays. Opus is missing from it, so it is not listed.
@@ -24,7 +24,8 @@ const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "m4a", "m4b", "mp4", "aac", "wav", "aif", "aiff", "caf", "mka",
     "alac",
 ];
-const INDEX_VERSION: u32 = 1;
+/// Version 2 added genre, audio properties and MusicBrainz ids.
+const INDEX_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
@@ -39,6 +40,18 @@ struct Entry {
     disc_no: u32,
     duration: f64,
     year: u32,
+    #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    bitrate: u32,
+    #[serde(default)]
+    sample_rate: u32,
+    #[serde(default)]
+    bit_depth: u32,
+    #[serde(default)]
+    channels: u32,
+    #[serde(default)]
+    mbid: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,12 +60,65 @@ struct IndexFile {
     entries: Vec<Entry>,
 }
 
+/// The scanned library. Every track is stored once, as its index entry;
+/// albums refer to entries by position and `Track` values are made only
+/// when asked for, which keeps large libraries small in memory.
 #[derive(Default)]
 struct Contents {
+    /// Sorted by path, so a path is found by binary search.
     entries: Vec<Entry>,
     albums: Vec<Album>,
-    tracks_by_album: HashMap<String, Vec<Track>>,
-    known: HashSet<PathBuf>,
+    /// Entry positions of each album, in playing order.
+    members: HashMap<String, Vec<u32>>,
+    /// Album position of each entry.
+    album_of: Vec<u32>,
+    /// Folded search text of each entry.
+    search: Vec<String>,
+}
+
+impl Contents {
+    fn position(&self, path: &Path) -> Option<usize> {
+        self.entries
+            .binary_search_by(|e| e.path.as_path().cmp(path))
+            .ok()
+    }
+
+    fn knows(&self, path: &Path) -> bool {
+        self.position(path).is_some()
+    }
+
+    fn track(&self, i: usize) -> Option<Track> {
+        let e = self.entries.get(i)?;
+        let album = self.albums.get(*self.album_of.get(i)? as usize)?;
+        Some(Track {
+            id: e.path.to_string_lossy().into_owned(),
+            source: LOCAL_SOURCE.into(),
+            title: e.title.clone(),
+            artist: if e.artist.is_empty() {
+                "Unknown artist".into()
+            } else {
+                e.artist.clone()
+            },
+            album: e.album.clone(),
+            album_id: album.id.clone(),
+            track_no: e.track_no,
+            disc_no: e.disc_no,
+            duration: e.duration,
+            year: e.year,
+            // The cover is looked up lazily from the album's first file.
+            cover: album.cover.clone(),
+            format: e
+                .path
+                .extension()
+                .map(|x| x.to_string_lossy().to_lowercase()),
+            genre: e.genre.clone(),
+            bitrate: e.bitrate,
+            sample_rate: e.sample_rate,
+            bit_depth: e.bit_depth,
+            channels: e.channels,
+            mbid: e.mbid.clone(),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -64,17 +130,37 @@ fn index_path() -> PathBuf {
     config::cache_dir().join("library.json")
 }
 
+/// Hand memory freed after a scan back to the system. glibc keeps it
+/// otherwise, and the process looks larger than it is.
+fn release_memory() {
+    // SAFETY: malloc_trim only walks the allocator's own free lists.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 impl LocalLibrary {
     /// The library as cached by the last scan.
     pub fn from_cache() -> Self {
         let entries = std::fs::read(index_path())
             .ok()
             .and_then(|b| serde_json::from_slice::<IndexFile>(&b).ok())
-            .filter(|f| f.version == INDEX_VERSION)
-            .map(|f| f.entries)
+            .filter(|f| f.version <= INDEX_VERSION)
+            .map(|f| {
+                let outdated = f.version < INDEX_VERSION;
+                let mut entries = f.entries;
+                if outdated {
+                    // Shown right away, read again by the next scan.
+                    for e in &mut entries {
+                        e.mtime = 0;
+                    }
+                }
+                entries
+            })
             .unwrap_or_default();
         let library = Self::default();
         library.replace(entries);
+        release_memory();
         library
     }
 
@@ -88,17 +174,6 @@ impl LocalLibrary {
     /// Scan `folders` and swap in the result. `progress` gets the number of
     /// files looked at so far. Returns the number of tracks.
     pub fn rescan(&self, folders: &[PathBuf], progress: &(dyn Fn(usize) + Sync)) -> usize {
-        let previous: HashMap<PathBuf, Entry> = self
-            .contents
-            .read()
-            .map(|c| {
-                c.entries
-                    .iter()
-                    .map(|e| (e.path.clone(), e.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let mut files = Vec::new();
         let mut visited = HashSet::new();
         for folder in folders {
@@ -108,38 +183,62 @@ impl LocalLibrary {
         files.dedup();
 
         let done = AtomicUsize::new(0);
+        let read = AtomicUsize::new(0);
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .clamp(1, 8);
         let chunk = files.len().div_ceil(threads).max(1);
-        let mut entries: Vec<Entry> = std::thread::scope(|scope| {
-            let handles: Vec<_> = files
-                .chunks(chunk)
-                .map(|part| {
-                    let previous = &previous;
-                    let done = &done;
-                    scope.spawn(move || {
-                        let mut out = Vec::with_capacity(part.len());
-                        for path in part {
-                            if let Some(entry) = entry_for(path, previous.get(path)) {
-                                out.push(entry);
-                            }
-                            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(200) {
-                                progress(n);
-                            }
-                        }
-                        out
-                    })
-                })
+        let (mut entries, before) = {
+            // Unchanged files are taken from the current index; reading it
+            // in place avoids a second copy of the whole library.
+            let Ok(current) = self.contents.read() else {
+                return 0;
+            };
+            let previous: HashMap<&Path, &Entry> = current
+                .entries
+                .iter()
+                .map(|e| (e.path.as_path(), e))
                 .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
+            let entries: Vec<Entry> = std::thread::scope(|scope| {
+                let handles: Vec<_> = files
+                    .chunks(chunk)
+                    .map(|part| {
+                        let (previous, done, read) = (&previous, &done, &read);
+                        scope.spawn(move || {
+                            let mut out = Vec::with_capacity(part.len());
+                            for path in part {
+                                let old = previous.get(path.as_path()).copied();
+                                if let Some(entry) = entry_for(path, old) {
+                                    if old.is_none_or(|o| {
+                                        (o.mtime, o.size) != (entry.mtime, entry.size)
+                                    }) {
+                                        read.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    out.push(entry);
+                                }
+                                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n.is_multiple_of(200) {
+                                    progress(n);
+                                }
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            (entries, current.entries.len())
+        };
+        drop(files);
         let count = entries.len();
+        // Nothing new, changed or gone: keep what is there.
+        if read.load(Ordering::Relaxed) == 0 && count == before {
+            return count;
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
 
         let file = IndexFile {
             version: INDEX_VERSION,
@@ -149,6 +248,7 @@ impl LocalLibrary {
             let _ = config::write_private(&index_path(), &bytes);
         }
         self.replace(file.entries);
+        release_memory();
         count
     }
 }
@@ -230,6 +330,12 @@ fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
         disc_no: 0,
         duration: 0.0,
         year: 0,
+        genre: None,
+        bitrate: 0,
+        sample_rate: 0,
+        bit_depth: 0,
+        channels: 0,
+        mbid: None,
     };
 
     let file = Probe::open(path)
@@ -238,7 +344,12 @@ fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
         .and_then(|p| p.read());
     let Ok(file) = file else { return entry };
 
-    entry.duration = file.properties().duration().as_secs_f64();
+    let properties = file.properties();
+    entry.duration = properties.duration().as_secs_f64();
+    entry.bitrate = properties.audio_bitrate().unwrap_or(0);
+    entry.sample_rate = properties.sample_rate().unwrap_or(0);
+    entry.bit_depth = properties.bit_depth().map_or(0, u32::from);
+    entry.channels = properties.channels().map_or(0, u32::from);
     if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
         let clean = |s: Option<std::borrow::Cow<'_, str>>| {
             s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
@@ -259,23 +370,47 @@ fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
         entry.track_no = tag.track().unwrap_or(0);
         entry.disc_no = tag.disk().unwrap_or(0);
         entry.year = tag.date().map_or(0, |d| u32::from(d.year));
+        entry.genre = clean(tag.genre()).map(|g| tidy_genre(&g));
+        entry.mbid = tag
+            .get_string(ItemKey::MusicBrainzRecordingId)
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_mbid(s));
     }
     entry
 }
 
-fn build(entries: Vec<Entry>) -> Contents {
+/// ID3v1 style genres arrive as "(17)Rock" or "Rock\0Pop"; keep the first name.
+fn tidy_genre(genre: &str) -> String {
+    let first = genre
+        .split(['\0', ';', '/'])
+        .map(str::trim)
+        .find(|g| !g.is_empty())
+        .unwrap_or(genre.trim());
+    let name = first
+        .trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == ')')
+        .trim();
+    let name = if name.is_empty() { first } else { name };
+    name.chars().take(60).collect()
+}
+
+pub fn is_mbid(s: &str) -> bool {
+    s.len() == 36 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+fn build(mut entries: Vec<Entry>) -> Contents {
     struct Group {
         title: String,
         album_artist: Option<String>,
         artists: Vec<String>,
-        tracks: Vec<Track>,
+        members: Vec<u32>,
         year: u32,
+        genres: HashMap<String, usize>,
     }
 
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries.dedup_by(|a, b| a.path == b.path);
     let mut groups: HashMap<String, Group> = HashMap::new();
-    let mut known = HashSet::with_capacity(entries.len());
-    for e in &entries {
-        known.insert(e.path.clone());
+    for (i, e) in entries.iter().enumerate() {
         // With an album artist the album is that artist's, wherever its
         // files are. Without one, a folder keeps compilations together.
         let key = match &e.album_artist {
@@ -290,45 +425,28 @@ fn build(entries: Vec<Entry>) -> Contents {
             ),
         };
         let id = format!("{:016x}", fnv(key.as_bytes()));
-        let group = groups.entry(id.clone()).or_insert_with(|| Group {
+        let group = groups.entry(id).or_insert_with(|| Group {
             title: e.album.clone(),
             album_artist: e.album_artist.clone(),
             artists: Vec::new(),
-            tracks: Vec::new(),
+            members: Vec::new(),
             year: 0,
+            genres: HashMap::new(),
         });
         if !e.artist.is_empty() && !group.artists.contains(&e.artist) {
             group.artists.push(e.artist.clone());
         }
         group.year = group.year.max(e.year);
-        let path = e.path.to_string_lossy().into_owned();
-        group.tracks.push(Track {
-            id: path.clone(),
-            source: LOCAL_SOURCE.into(),
-            title: e.title.clone(),
-            artist: if e.artist.is_empty() {
-                "Unknown artist".into()
-            } else {
-                e.artist.clone()
-            },
-            album: e.album.clone(),
-            album_id: id,
-            track_no: e.track_no,
-            disc_no: e.disc_no,
-            duration: e.duration,
-            year: e.year,
-            cover: Some(path),
-            format: e
-                .path
-                .extension()
-                .map(|x| x.to_string_lossy().to_lowercase()),
-        });
+        if let Some(genre) = &e.genre {
+            *group.genres.entry(genre.clone()).or_default() += 1;
+        }
+        group.members.push(i as u32);
     }
 
-    let mut albums = Vec::with_capacity(groups.len());
-    let mut tracks_by_album = HashMap::with_capacity(groups.len());
+    let mut albums: Vec<(Album, Vec<u32>)> = Vec::with_capacity(groups.len());
     for (id, mut group) in groups {
-        group.tracks.sort_by(|a, b| {
+        group.members.sort_by(|&a, &b| {
+            let (a, b) = (&entries[a as usize], &entries[b as usize]);
             (a.disc_no, a.track_no, &a.title).cmp(&(b.disc_no, b.track_no, &b.title))
         });
         let artist = match group.album_artist {
@@ -339,31 +457,59 @@ fn build(entries: Vec<Entry>) -> Contents {
                 _ => "Various artists".into(),
             },
         };
-        // The cover is looked up lazily from the first track's tags or
-        // folder; the album id points the cover loader at that file.
-        let cover = group.tracks.first().and_then(|t| t.cover.clone());
-        for t in &mut group.tracks {
-            t.cover = cover.clone();
-        }
-        albums.push(Album {
-            id: id.clone(),
-            source: LOCAL_SOURCE.into(),
-            title: group.title,
-            artist,
-            year: group.year,
-            track_count: group.tracks.len() as u32,
-            duration: group.tracks.iter().map(|t| t.duration).sum(),
-            cover,
-        });
-        tracks_by_album.insert(id, group.tracks);
+        // The album's first file leads the cover loader to tags or folder.
+        let cover = group
+            .members
+            .first()
+            .map(|&i| entries[i as usize].path.to_string_lossy().into_owned());
+        // The genre most of the album's tracks carry.
+        let genre = group
+            .genres
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(g, _)| g);
+        let duration = group
+            .members
+            .iter()
+            .map(|&i| entries[i as usize].duration)
+            .sum();
+        albums.push((
+            Album {
+                id,
+                source: LOCAL_SOURCE.into(),
+                title: group.title,
+                artist,
+                year: group.year,
+                track_count: group.members.len() as u32,
+                duration,
+                cover,
+                genre,
+            },
+            group.members,
+        ));
     }
-    albums.sort_by_cached_key(|a| (sort_key(&a.artist), a.year, sort_key(&a.title)));
+    albums.sort_by_cached_key(|(a, _)| (sort_key(&a.artist), a.year, sort_key(&a.title)));
 
+    let mut album_of = vec![0u32; entries.len()];
+    let mut members = HashMap::with_capacity(albums.len());
+    let mut list = Vec::with_capacity(albums.len());
+    for (n, (album, m)) in albums.into_iter().enumerate() {
+        for &i in &m {
+            album_of[i as usize] = n as u32;
+        }
+        members.insert(album.id.clone(), m);
+        list.push(album);
+    }
+    let search = entries
+        .iter()
+        .map(|e| crate::model::fold(&format!("{} \u{1} {} \u{1} {}", e.title, e.artist, e.album)))
+        .collect();
     Contents {
         entries,
-        albums,
-        tracks_by_album,
-        known,
+        albums: list,
+        members,
+        album_of,
+        search,
     }
 }
 
@@ -416,34 +562,78 @@ impl Backend for LocalLibrary {
     }
 
     fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
-        Ok(self
-            .contents
-            .read()
-            .ok()
-            .and_then(|c| c.tracks_by_album.get(album_id).cloned())
+        let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        Ok(contents
+            .members
+            .get(album_id)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|&i| contents.track(i as usize))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
     fn search_tracks(&self, query: &str) -> Result<Vec<Track>> {
-        let needle = query.to_lowercase();
+        let matcher = Matcher::new(query);
+        if matcher.is_empty() {
+            return Ok(Vec::new());
+        }
         let contents = self.contents.read().map_err(|_| "library unavailable")?;
-        let mut found: Vec<Track> = contents
-            .tracks_by_album
-            .values()
-            .flatten()
-            .filter(|t| t.matches(&needle))
-            .take(300)
-            .cloned()
+        let mut scored: Vec<(u32, usize)> = contents
+            .search
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hay)| matcher.score(hay).map(|s| (s, i)))
             .collect();
-        found.sort_by_cached_key(|t| {
-            (
-                sort_key(&t.artist),
-                sort_key(&t.album),
-                t.disc_no,
-                t.track_no,
-            )
-        });
-        Ok(found)
+        // Best matches first, then the library order.
+        let order = |i: usize| {
+            let e = &contents.entries[i];
+            let album = contents.album_of[i];
+            (album, e.disc_no, e.track_no)
+        };
+        scored.sort_by_key(|&(score, i)| (std::cmp::Reverse(score), order(i)));
+        Ok(scored
+            .into_iter()
+            .take(300)
+            .filter_map(|(_, i)| contents.track(i))
+            .collect())
+    }
+
+    fn lyrics(&self, track: &Track) -> Result<Option<Lyrics>> {
+        let path = PathBuf::from(&track.id);
+        let known = self
+            .contents
+            .read()
+            .map(|c| c.knows(&path))
+            .unwrap_or(false);
+        if !known {
+            return Ok(None);
+        }
+        // A .lrc file next to the track wins over lyrics in the tags.
+        for ext in ["lrc", "LRC"] {
+            let side = path.with_extension(ext);
+            if let Ok(meta) = std::fs::metadata(&side)
+                && meta.is_file()
+                && meta.len() < 1024 * 1024
+                && let Ok(bytes) = std::fs::read(&side)
+                && let Some(lyrics) = Lyrics::parse(&String::from_utf8_lossy(&bytes))
+            {
+                return Ok(Some(lyrics));
+            }
+        }
+        let Ok(file) = Probe::open(&path)
+            .map(|p| p.options(ParseOptions::new().read_cover_art(false)))
+            .and_then(|p| p.guess_file_type().map_err(Into::into))
+            .and_then(|p| p.read())
+        else {
+            return Ok(None);
+        };
+        let text = file
+            .tags()
+            .iter()
+            .find_map(|tag| tag.get_string(ItemKey::Lyrics).map(str::to_string));
+        Ok(text.and_then(|t| Lyrics::parse(&t)))
     }
 
     fn cover(&self, cover: &str, _size: u32) -> Result<Vec<u8>> {
@@ -452,7 +642,7 @@ impl Backend for LocalLibrary {
         let known = self
             .contents
             .read()
-            .map(|c| c.known.contains(&path))
+            .map(|c| c.knows(&path))
             .unwrap_or(false);
         if !known {
             return Err("not in the library".into());
@@ -473,7 +663,7 @@ impl Backend for LocalLibrary {
         let known = self
             .contents
             .read()
-            .map(|c| c.known.contains(&path))
+            .map(|c| c.knows(&path))
             .unwrap_or(false);
         if !known {
             return Err("the file is no longer in the library".into());
@@ -505,6 +695,12 @@ mod tests {
             disc_no: 1,
             duration: 100.0,
             year: 2001,
+            genre: Some("Jazz".into()),
+            bitrate: 900,
+            sample_rate: 44100,
+            bit_depth: 16,
+            channels: 2,
+            mbid: None,
         }
     }
 
@@ -524,9 +720,53 @@ mod tests {
         let big = contents.albums.iter().find(|a| a.title == "Big").unwrap();
         assert_eq!(big.track_count, 2);
         let alpha = contents.albums.iter().find(|a| a.title == "Alpha").unwrap();
-        let tracks = &contents.tracks_by_album[&alpha.id];
+        let tracks: Vec<Track> = contents.members[&alpha.id]
+            .iter()
+            .filter_map(|&i| contents.track(i as usize))
+            .collect();
         assert_eq!(tracks[0].title, "t1");
+        assert_eq!(tracks[0].album_id, alpha.id);
+        assert_eq!(tracks[1].cover, alpha.cover);
+        assert!(contents.knows(Path::new("/m/c/2.flac")));
+        assert!(!contents.knows(Path::new("/m/c/3.flac")));
         assert_eq!(alpha.duration, 200.0);
+        assert_eq!(alpha.genre.as_deref(), Some("Jazz"));
+        assert_eq!(contents.search.len(), 6);
+    }
+
+    #[test]
+    fn genres_are_tidied() {
+        assert_eq!(tidy_genre("(17)Rock"), "Rock");
+        assert_eq!(tidy_genre("Rock\0Pop"), "Rock");
+        assert_eq!(tidy_genre("Hip-Hop; Rap"), "Hip-Hop");
+        assert_eq!(tidy_genre("(17)"), "(17)");
+    }
+
+    #[test]
+    fn lyrics_come_from_a_sidecar_file() {
+        let dir = std::env::temp_dir().join(format!("canora-lrc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.mp3");
+        std::fs::write(&song, b"not audio").unwrap();
+        std::fs::write(dir.join("song.lrc"), "[00:01.00]Hello\n[00:02.00]World").unwrap();
+        let library = LocalLibrary::default();
+        let mut e = entry(song.to_str().unwrap(), "A", "B", None, 1);
+        e.path = song.clone();
+        library.replace(vec![e]);
+        let track = Track {
+            id: song.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let lyrics = library.lyrics(&track).unwrap().unwrap();
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[1].text, "World");
+        // Files outside the library are not read.
+        let other = Track {
+            id: dir.join("other.mp3").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert!(library.lyrics(&other).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

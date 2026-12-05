@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::config::StreamQuality;
-use crate::model::{Album, Track};
+use crate::model::{Album, Lyrics, Track};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -32,6 +32,10 @@ pub trait Backend: Send + Sync {
     fn now_playing(&self, _track: &Track) {}
     /// The track was played far enough to count.
     fn scrobble(&self, _track: &Track) {}
+    /// Lyrics for the track, synced where the source has times.
+    fn lyrics(&self, _track: &Track) -> Result<Option<Lyrics>> {
+        Ok(None)
+    }
 }
 
 /// All configured sources by id, shared by the UI and the player thread.
@@ -86,17 +90,50 @@ pub fn agent() -> ureq::Agent {
         .into()
 }
 
+/// A sentence a person can act on, rather than the library's wording.
 pub fn describe(error: ureq::Error) -> String {
+    use std::io::ErrorKind;
     match error {
         ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
             "the server refused the login".into()
         }
         ureq::Error::StatusCode(404) => "not found on the server".into(),
+        ureq::Error::StatusCode(code @ (502..=504)) => {
+            format!("the server is not available right now (HTTP {code})")
+        }
+        ureq::Error::StatusCode(code @ 500..=599) => {
+            format!("the server ran into a problem (HTTP {code})")
+        }
         ureq::Error::StatusCode(code) => format!("the server answered with HTTP {code}"),
-        ureq::Error::Io(e) => format!("connection failed: {e}"),
+        ureq::Error::Io(e) => match e.kind() {
+            ErrorKind::ConnectionRefused => {
+                "the server refused the connection; is it running?".into()
+            }
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
+                "the connection was interrupted".into()
+            }
+            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
+                "the network is not reachable; check the connection".into()
+            }
+            ErrorKind::TimedOut => "the server did not answer in time".into(),
+            _ => format!("connection failed: {e}"),
+        },
         ureq::Error::Timeout(_) => "the server did not answer in time".into(),
-        ureq::Error::HostNotFound => "server not found".into(),
-        other => other.to_string(),
+        ureq::Error::HostNotFound => "server not found; check the address".into(),
+        ureq::Error::ConnectionFailed => "could not connect to the server".into(),
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => {
+            "the server redirected too often".into()
+        }
+        ureq::Error::BodyExceedsLimit(_) => "the server sent more data than expected".into(),
+        ureq::Error::BodyStalled => "the download stalled".into(),
+        other => {
+            let text = other.to_string();
+            if text.to_lowercase().contains("certificate") {
+                format!("the server's certificate is not trusted ({text})")
+            } else {
+                text
+            }
+        }
     }
 }
 
@@ -372,6 +409,14 @@ mod tests {
         assert!(!is_plain_remote("http://nas.local:4533"));
         assert!(is_plain_remote("http://music.example.org"));
         assert!(is_plain_remote("http://8.8.8.8"));
+    }
+
+    #[test]
+    fn errors_read_as_sentences() {
+        assert!(describe(ureq::Error::StatusCode(503)).contains("not available"));
+        assert!(describe(ureq::Error::HostNotFound).contains("check the address"));
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(describe(ureq::Error::Io(refused)).contains("is it running"));
     }
 
     #[test]

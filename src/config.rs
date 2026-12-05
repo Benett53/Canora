@@ -108,6 +108,17 @@ pub struct Config {
     pub source: String,
     /// Set once the first-run defaults have been applied.
     pub initialised: bool,
+    pub eq_enabled: bool,
+    /// dB per band, see [`crate::eq::BANDS`].
+    pub eq_gains: [f32; 10],
+    /// Take the accent colour from the playing cover.
+    pub accent_from_cover: bool,
+    /// The accent when it does not come from the cover.
+    pub accent: [u8; 3],
+    /// Shorter, calmer transitions.
+    pub reduce_motion: bool,
+    /// Now playing shows lyrics instead of the queue.
+    pub show_lyrics: bool,
 }
 
 impl Default for Config {
@@ -125,6 +136,12 @@ impl Default for Config {
             device_id: String::new(),
             source: crate::model::LOCAL_SOURCE.into(),
             initialised: false,
+            eq_enabled: false,
+            eq_gains: [0.0; 10],
+            accent_from_cover: true,
+            accent: [0xD9, 0xA5, 0x5B],
+            reduce_motion: false,
+            show_lyrics: false,
         }
     }
 }
@@ -145,6 +162,13 @@ impl Config {
             }
         }
         config.volume = config.volume.clamp(0.0, 1.0);
+        for g in &mut config.eq_gains {
+            *g = if g.is_finite() {
+                g.clamp(-crate::eq::RANGE, crate::eq::RANGE)
+            } else {
+                0.0
+            };
+        }
         config
     }
 
@@ -302,6 +326,14 @@ mod tests {
     fn random_hex_has_requested_length() {
         assert_eq!(random_hex(16).len(), 16);
         assert_ne!(random_hex(16), random_hex(16));
+    }
+
+    #[test]
+    fn older_configs_get_new_defaults() {
+        let config: Config = serde_json::from_str(r#"{"volume":0.5}"#).unwrap();
+        assert!(config.accent_from_cover);
+        assert_eq!(config.eq_gains, [0.0; 10]);
+        assert_eq!(config.volume, 0.5);
     }
 
     #[test]

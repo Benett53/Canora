@@ -3,7 +3,7 @@
 
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
-    Align2, Color32, CornerRadius, Painter, Rect, Response, Sense, Stroke, TextureId, Ui, Vec2,
+    Align2, Color32, CornerRadius, Id, Painter, Rect, Response, Sense, Stroke, TextureId, Ui, Vec2,
     pos2, vec2,
 };
 
@@ -11,17 +11,84 @@ use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
 use crate::config::fnv;
 
-/// A square icon button without a frame; hover shows a soft disc.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+static CALM: AtomicBool = AtomicBool::new(false);
+
+/// Reduced motion: transitions finish at once.
+pub fn set_calm(calm: bool) {
+    CALM.store(calm, Ordering::Relaxed);
+}
+
+pub fn calm() -> bool {
+    CALM.load(Ordering::Relaxed)
+}
+
+/// 0 → 1 as `on` becomes true, eased out; back again when it turns false.
+pub fn anim(ctx: &egui::Context, id: Id, on: bool, seconds: f32) -> f32 {
+    let seconds = if calm() { 0.0 } else { seconds };
+    ctx.animate_bool_with_time_and_easing(id, on, seconds, egui::emath::easing::cubic_out)
+}
+
+/// A value that glides towards `target`, fast at first and settling softly.
+/// `speed` is roughly the inverse of the time constant in seconds.
+pub fn follow(ctx: &egui::Context, id: Id, target: f32, speed: f32) -> f32 {
+    if calm() {
+        ctx.data_mut(|d| d.insert_temp(id, target));
+        return target;
+    }
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+    let current = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || target));
+    let next = current + (target - current) * (1.0 - (-dt * speed).exp());
+    let next = if (target - next).abs() < 0.25 {
+        target
+    } else {
+        ctx.request_repaint();
+        next
+    };
+    ctx.data_mut(|d| d.insert_temp(id, next));
+    next
+}
+
+/// Progress of a transition that started at `since`, eased out.
+pub fn since(ctx: &egui::Context, since: std::time::Instant, seconds: f32) -> f32 {
+    if calm() {
+        return 1.0;
+    }
+    let t = (since.elapsed().as_secs_f32() / seconds).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
+}
+
+/// A square icon button without a frame; hover fades in a soft disc.
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32, tooltip: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        if hovered {
-            ui.painter()
-                .circle_filled(rect.center(), size * 0.5, theme::hover());
+        let ctx = ui.ctx();
+        let hover = anim(ctx, response.id.with("hover"), response.hovered(), 0.16);
+        let press = anim(
+            ctx,
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+            0.08,
+        );
+        if hover > 0.0 {
+            ui.painter().circle_filled(
+                rect.center(),
+                size * 0.5 * (0.72 + 0.28 * hover),
+                theme::hover().gamma_multiply(hover),
+            );
         }
-        let tint = if hovered { TEXT } else { color };
-        icons::paint(ui.painter(), rect.shrink(size * 0.24), icon, tint);
+        let tint = theme::mix(color, TEXT, hover);
+        icons::paint(
+            ui.painter(),
+            rect.shrink(size * (0.24 + 0.04 * press)),
+            icon,
+            tint,
+        );
     }
     if tooltip.is_empty() {
         response
@@ -39,36 +106,52 @@ pub fn toggle_icon(
     accent: Color32,
     tooltip: &str,
 ) -> Response {
-    let response = icon_button(ui, icon, size, if on { accent } else { DIM }, tooltip);
-    if on {
+    let id = ui.next_auto_id();
+    let t = anim(ui.ctx(), id.with("on"), on, 0.2);
+    let response = icon_button(ui, icon, size, theme::mix(DIM, accent, t), tooltip);
+    if t > 0.0 {
         let r = response.rect;
-        ui.painter()
-            .circle_filled(pos2(r.center().x, r.bottom() - 1.0), 1.8, accent);
+        ui.painter().circle_filled(
+            pos2(r.center().x, r.bottom() - 1.0),
+            1.8 * t,
+            accent.gamma_multiply(t),
+        );
     }
     response
 }
 
-/// The round play/pause button.
+/// The round play/pause button; the icon morphs between the two shapes.
 pub fn play_button(ui: &mut Ui, playing: bool, size: f32, accent: Color32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if ui.is_rect_visible(rect) {
-        let grow = if response.hovered() { 1.0 } else { 0.0 };
-        let fill = if response.is_pointer_button_down_on() {
-            theme::mix(accent, Color32::BLACK, 0.15)
-        } else {
-            accent
-        };
-        ui.painter()
-            .circle_filled(rect.center(), size * 0.5 + grow, fill);
-        let icon = if playing { Icon::Pause } else { Icon::Play };
-        let inner = rect.shrink(size * 0.29);
+        let ctx = ui.ctx();
+        let hover = anim(ctx, response.id.with("hover"), response.hovered(), 0.18);
+        let press = anim(
+            ctx,
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+            0.08,
+        );
+        let morph = anim(ctx, response.id.with("morph"), playing, 0.24);
+        let radius = size * 0.5 * (1.0 + 0.04 * hover - 0.06 * press);
+        let fill = theme::mix(
+            theme::mix(accent, Color32::WHITE, 0.08 * hover),
+            Color32::BLACK,
+            0.15 * press,
+        );
+        if hover > 0.0 {
+            ui.painter().circle_filled(
+                rect.center(),
+                radius + 5.0 * hover,
+                accent.gamma_multiply(0.16 * hover),
+            );
+        }
+        ui.painter().circle_filled(rect.center(), radius, fill);
+        let inner = Rect::from_center_size(rect.center(), Vec2::splat(radius * 2.0))
+            .shrink(radius * 2.0 * 0.29);
         // The triangle's visual centre sits right of its box.
-        let inner = if playing {
-            inner
-        } else {
-            inner.translate(vec2(size * 0.03, 0.0))
-        };
-        icons::paint(ui.painter(), inner, icon, theme::on(accent));
+        let inner = inner.translate(vec2(size * 0.03 * (1.0 - morph), 0.0));
+        icons::play_pause(ui.painter(), inner, morph, theme::on(accent));
     }
     response
 }
@@ -96,36 +179,32 @@ pub fn pill(
     let size = vec2(galley.size().x + icon_w + 34.0, 38.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
+        let ctx = ui.ctx();
+        let hover = anim(ctx, response.id.with("hover"), response.hovered(), 0.16);
+        let press = anim(
+            ctx,
+            response.id.with("press"),
+            response.is_pointer_button_down_on(),
+            0.08,
+        );
         let (fill, stroke, text) = match style {
             PillStyle::Primary => (
-                if hovered {
-                    theme::mix(accent, Color32::WHITE, 0.1)
-                } else {
-                    accent
-                },
+                theme::mix(accent, Color32::WHITE, 0.1 * hover),
                 Stroke::NONE,
                 theme::on(accent),
             ),
             PillStyle::Outline => (
-                if hovered {
-                    theme::hover()
-                } else {
-                    Color32::TRANSPARENT
-                },
-                Stroke::new(1.0, theme::white(60)),
+                theme::hover().gamma_multiply(hover),
+                Stroke::new(1.0, theme::white(60 + (40.0 * hover) as u8)),
                 TEXT,
             ),
             PillStyle::Ghost => (
-                if hovered {
-                    theme::hover()
-                } else {
-                    theme::surface()
-                },
+                theme::mix(theme::surface(), theme::hover(), hover),
                 Stroke::NONE,
                 TEXT,
             ),
         };
+        let rect = rect.shrink(1.5 * press);
         let painter = ui.painter();
         painter.rect(
             rect,
@@ -149,7 +228,6 @@ pub fn pill(
             galley,
             text,
         );
-        let _ = text;
     }
     response
 }
@@ -162,22 +240,19 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Respon
     let size = vec2(galley.size().x + 22.0, 28.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let (fill, color) = if selected {
-            (
-                accent.gamma_multiply(0.22),
-                theme::mix(accent, Color32::WHITE, 0.35),
-            )
-        } else if response.hovered() {
-            (theme::hover(), TEXT)
-        } else {
-            (Color32::TRANSPARENT, DIM)
-        };
+        let ctx = ui.ctx();
+        let on = anim(ctx, response.id.with("on"), selected, 0.2);
+        let hover = anim(ctx, response.id.with("hover"), response.hovered(), 0.14);
+        let idle_fill = theme::hover().gamma_multiply(hover);
+        let fill = theme::mix(idle_fill, accent.gamma_multiply(0.22), on);
+        let idle_text = theme::mix(DIM, TEXT, hover);
+        let color = theme::mix(idle_text, theme::mix(accent, Color32::WHITE, 0.35), on);
         ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
-        if !selected {
+        if on < 1.0 {
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(14),
-                Stroke::new(1.0, theme::white(22)),
+                Stroke::new(1.0, theme::white(22).gamma_multiply(1.0 - on)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -186,6 +261,26 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Respon
             galley,
             color,
         );
+    }
+    response
+}
+
+/// A colour swatch for picking the accent.
+pub fn swatch(ui: &mut Ui, color: Color32, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let ctx = ui.ctx();
+        let on = anim(ctx, response.id.with("on"), selected, 0.2);
+        let hover = anim(ctx, response.id.with("hover"), response.hovered(), 0.14);
+        let r = 11.0 + 2.0 * hover - 2.0 * on;
+        ui.painter().circle_filled(rect.center(), r, color);
+        if on > 0.0 {
+            ui.painter().circle_stroke(
+                rect.center(),
+                13.5,
+                Stroke::new(2.0, TEXT.gamma_multiply(on)),
+            );
+        }
     }
     response
 }
@@ -207,8 +302,13 @@ pub fn bar(
     }
     if ui.is_rect_visible(rect) {
         let shown = value.unwrap_or(fraction).clamp(0.0, 1.0);
-        let active = response.hovered() || response.dragged();
-        let t = if active { thick + 2.0 } else { thick };
+        let active = anim(
+            ui.ctx(),
+            response.id.with("active"),
+            response.hovered() || response.dragged(),
+            0.16,
+        );
+        let t = thick + 2.0 * active;
         let y = rect.center().y;
         let track = Rect::from_min_max(
             pos2(rect.left(), y - t / 2.0),
@@ -220,22 +320,21 @@ pub fn bar(
             track.min,
             pos2(track.left() + track.width() * shown, track.bottom()),
         );
-        let fill = if active {
-            accent
-        } else {
-            theme::mix(accent, TEXT, 0.25)
-        };
+        let fill = theme::mix(theme::mix(accent, TEXT, 0.25), accent, active);
         painter.rect_filled(filled, CornerRadius::same(4), fill);
-        if active {
-            painter.circle_filled(pos2(filled.right(), y), 6.5, TEXT);
+        if active > 0.0 {
+            painter.circle_filled(pos2(filled.right(), y), 6.5 * active, TEXT);
         }
     }
     (response, value)
 }
 
-/// Sidebar entry. `selected` draws the accent marker.
+/// Sidebar entry. The selected entry of a `group` gets a highlight that
+/// glides from the previously selected one.
+#[allow(clippy::too_many_arguments)]
 pub fn nav_item(
     ui: &mut Ui,
+    group: &str,
     icon: Icon,
     label: &str,
     detail: Option<&str>,
@@ -245,28 +344,36 @@ pub fn nav_item(
 ) -> Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+    let ctx = ui.ctx().clone();
+    let hover = anim(&ctx, response.id.with("hover"), response.hovered(), 0.14);
+    let on = anim(&ctx, response.id.with("on"), selected, 0.22);
+    if selected {
+        let y = follow(&ctx, Id::new(("nav-highlight", group)), rect.top(), 16.0);
+        let glide = Rect::from_min_size(pos2(rect.left(), y), rect.size());
+        let painter = ui.painter();
+        painter.rect_filled(glide, CornerRadius::same(8), theme::white(14));
+        painter.rect_filled(
+            Rect::from_min_size(pos2(glide.left(), glide.top() + 9.0), vec2(3.0, 16.0)),
+            CornerRadius::same(2),
+            accent,
+        );
+    }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        if selected {
-            painter.rect_filled(rect, CornerRadius::same(8), theme::white(14));
+        if hover > 0.0 && !selected {
             painter.rect_filled(
-                Rect::from_min_size(pos2(rect.left(), rect.top() + 9.0), vec2(3.0, 16.0)),
-                CornerRadius::same(2),
-                accent,
+                rect,
+                CornerRadius::same(8),
+                theme::white(8).gamma_multiply(hover),
             );
-        } else if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(8), theme::white(8));
         }
-        let color = if selected {
-            TEXT
-        } else {
-            theme::mix(DIM, TEXT, 0.25)
-        };
+        let idle = theme::mix(DIM, TEXT, 0.25 + 0.5 * hover);
+        let color = theme::mix(idle, TEXT, on);
         icons::paint(
             painter,
             Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), Vec2::splat(17.0)),
             icon,
-            if selected { accent } else { color },
+            theme::mix(idle, accent, on),
         );
         let right_reserve = if detail.is_some() { 46.0 } else { 12.0 };
         let galley = painter.layout_job(theme::line_job(
@@ -276,7 +383,10 @@ pub fn nav_item(
             rect.width() - 42.0 - right_reserve,
         ));
         painter.galley(
-            pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0),
+            pos2(
+                rect.left() + 40.0 + 2.0 * hover * (1.0 - on),
+                rect.center().y - galley.size().y / 2.0,
+            ),
             galley,
             color,
         );
@@ -296,18 +406,49 @@ pub fn nav_item(
     response
 }
 
-/// A square cover with rounded corners, or a generated placeholder.
+/// Three bars that dance while music plays and rest when it pauses.
+pub fn playing_bars(ui: &Ui, rect: Rect, color: Color32, playing: bool) {
+    let ctx = ui.ctx();
+    let id = Id::new("playing-bars");
+    let level = anim(ctx, id, playing, 0.3);
+    let time = ctx.input(|i| i.time) as f32;
+    let w = rect.width() / 5.0;
+    let painter = ui.painter();
+    for (i, (speed, phase, rest)) in [(5.3, 0.0, 0.45), (6.7, 1.7, 0.75), (4.6, 3.1, 0.3)]
+        .into_iter()
+        .enumerate()
+    {
+        let wave = 0.5 + 0.5 * (time * speed + phase).sin() * (time * speed * 0.37 + phase).cos();
+        let h = rect.height() * (rest + (0.2 + 0.8 * wave - rest) * level).clamp(0.15, 1.0);
+        let x = rect.left() + w * (2.0 * i as f32);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + w, rect.bottom())),
+            CornerRadius::same(1),
+            color,
+        );
+    }
+    if (playing || level > 0.0) && !calm() {
+        // Twenty frames a second is smooth enough and keeps the CPU idle.
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+/// A square cover with rounded corners, or a generated placeholder. A cover
+/// that arrives while it is on screen fades in over the placeholder.
 pub fn cover(ui: &Ui, rect: Rect, texture: Option<TextureId>, seed: &str, radius: f32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    match texture {
-        Some(id) => {
-            egui::Image::new((id, rect.size()))
-                .corner_radius(CornerRadius::same(radius as u8))
-                .paint_at(ui, rect);
-        }
-        None => placeholder(ui.painter(), rect, seed, radius),
+    let key = Id::new(("cover-in", seed, rect.width() as i32));
+    let shown = anim(ui.ctx(), key, texture.is_some(), 0.35);
+    if shown < 1.0 {
+        placeholder(ui.painter(), rect, seed, radius);
+    }
+    if let Some(id) = texture {
+        egui::Image::new((id, rect.size()))
+            .corner_radius(CornerRadius::same(radius as u8))
+            .tint(Color32::WHITE.gamma_multiply(shown))
+            .paint_at(ui, rect);
     }
 }
 

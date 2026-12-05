@@ -6,7 +6,6 @@ use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Play,
-    Pause,
     Previous,
     Next,
     Shuffle,
@@ -25,8 +24,9 @@ pub enum Icon {
     Plus,
     Close,
     Back,
-    Bars,
     Refresh,
+    Lyrics,
+    Info,
 }
 
 struct Canvas<'a> {
@@ -121,10 +121,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     const W: f32 = 0.085;
     match icon {
         Icon::Play => c.fill(&[(0.3, 0.18), (0.82, 0.5), (0.3, 0.82)]),
-        Icon::Pause => {
-            c.rect(0.26, 0.2, 0.42, 0.8, 0.04);
-            c.rect(0.58, 0.2, 0.74, 0.8, 0.04);
-        }
         Icon::Previous => {
             c.rect(0.2, 0.24, 0.3, 0.76, 0.03);
             c.fill(&[(0.8, 0.22), (0.8, 0.78), (0.32, 0.5)]);
@@ -234,10 +230,19 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             c.line(&[(0.74, 0.26), (0.26, 0.74)], W);
         }
         Icon::Back => c.line(&[(0.62, 0.2), (0.32, 0.5), (0.62, 0.8)], 0.1),
-        Icon::Bars => {
-            c.rect(0.2, 0.42, 0.32, 0.8, 0.03);
-            c.rect(0.44, 0.22, 0.56, 0.8, 0.03);
-            c.rect(0.68, 0.52, 0.8, 0.8, 0.03);
+        Icon::Lyrics => {
+            c.line(&[(0.14, 0.26), (0.62, 0.26)], W);
+            c.line(&[(0.14, 0.46), (0.52, 0.46)], W);
+            c.line(&[(0.14, 0.66), (0.4, 0.66)], W);
+            // A note beside the lines.
+            c.line(&[(0.8, 0.22), (0.8, 0.7)], W);
+            c.line(&[(0.8, 0.22), (0.9, 0.3)], W);
+            c.circle(0.72, 0.72, 0.09);
+        }
+        Icon::Info => {
+            c.ring(0.5, 0.5, 0.36, W);
+            c.circle(0.5, 0.33, 0.045);
+            c.line(&[(0.5, 0.46), (0.5, 0.7)], W);
         }
         Icon::Refresh => {
             c.arc(0.5, 0.5, 0.28, -1.2, 4.2, W);
@@ -249,4 +254,35 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             );
         }
     }
+}
+
+/// Play (`t = 0`) turning into pause (`t = 1`): the triangle splits into two
+/// halves that straighten into bars.
+pub fn play_pause(painter: &Painter, rect: Rect, t: f32, color: Color32) {
+    let t = t.clamp(0.0, 1.0);
+    let at = |x: f32, y: f32| {
+        pos2(
+            rect.left() + x * rect.width(),
+            rect.top() + y * rect.height(),
+        )
+    };
+    let lerp = |a: (f32, f32), b: (f32, f32)| at(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+    // Top and bottom edge of the triangle at x.
+    let top = |x: f32| 0.18 + (x - 0.3) / 0.52 * 0.32;
+    let bottom = |x: f32| 0.82 - (x - 0.3) / 0.52 * 0.32;
+    let (split_l, split_r) = (0.565, 0.555);
+    let left = [
+        lerp((0.3, 0.18), (0.26, 0.2)),
+        lerp((split_l, top(split_l)), (0.42, 0.2)),
+        lerp((split_l, bottom(split_l)), (0.42, 0.8)),
+        lerp((0.3, 0.82), (0.26, 0.8)),
+    ];
+    let right = [
+        lerp((split_r, top(split_r)), (0.58, 0.2)),
+        lerp((0.82, 0.49), (0.74, 0.2)),
+        lerp((0.82, 0.51), (0.74, 0.8)),
+        lerp((split_r, bottom(split_r)), (0.58, 0.8)),
+    ];
+    painter.add(Shape::convex_polygon(left.to_vec(), color, Stroke::NONE));
+    painter.add(Shape::convex_polygon(right.to_vec(), color, Stroke::NONE));
 }

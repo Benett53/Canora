@@ -7,7 +7,7 @@ use md5::{Digest, Md5};
 use serde::Deserialize;
 
 use crate::config::{StreamQuality, random_hex};
-use crate::model::{Album, Track};
+use crate::model::{Album, LyricLine, Lyrics, Track};
 use crate::source::{self, Backend, MediaInput, Result, StreamReader, encode};
 
 pub struct Subsonic {
@@ -32,6 +32,36 @@ struct Response {
     album_list2: Option<AlbumList>,
     album: Option<AlbumWithSongs>,
     search_result3: Option<SearchResult>,
+    lyrics_list: Option<LyricsList>,
+    lyrics: Option<PlainLyrics>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct LyricsList {
+    structured_lyrics: Vec<StructuredLyrics>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StructuredLyrics {
+    synced: bool,
+    /// Milliseconds to add to every line.
+    offset: f64,
+    line: Vec<ApiLine>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ApiLine {
+    start: Option<f64>,
+    value: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlainLyrics {
+    value: String,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +88,7 @@ struct ApiAlbum {
     song_count: u32,
     duration: f64,
     year: u32,
+    genre: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -86,6 +117,12 @@ struct ApiSong {
     year: u32,
     cover_art: Option<String>,
     suffix: Option<String>,
+    genre: Option<String>,
+    bit_rate: u32,
+    sampling_rate: u32,
+    bit_depth: u32,
+    channel_count: u32,
+    music_brainz_id: Option<String>,
 }
 
 impl Subsonic {
@@ -154,8 +191,39 @@ impl Subsonic {
             year: song.year,
             cover: song.cover_art,
             format: song.suffix,
+            genre: song.genre.filter(|g| !g.is_empty()),
+            bitrate: song.bit_rate,
+            sample_rate: song.sampling_rate,
+            bit_depth: song.bit_depth,
+            channels: song.channel_count,
+            mbid: song.music_brainz_id.filter(|m| crate::library::is_mbid(m)),
         }
     }
+}
+
+fn structured(list: LyricsList) -> Option<Lyrics> {
+    // Prefer synced lyrics when the server has both.
+    let mut all = list.structured_lyrics;
+    all.sort_by_key(|l| !l.synced);
+    let chosen = all.into_iter().find(|l| !l.line.is_empty())?;
+    let synced = chosen.synced && chosen.line.iter().any(|l| l.start.is_some());
+    if !synced {
+        let text: Vec<&str> = chosen.line.iter().map(|l| l.value.as_str()).collect();
+        return Lyrics::parse(&text.join("\n"));
+    }
+    let mut lines: Vec<LyricLine> = chosen
+        .line
+        .into_iter()
+        .map(|l| LyricLine {
+            time: ((l.start.unwrap_or(0.0) + chosen.offset) / 1000.0).max(0.0),
+            text: l.value.trim().to_string(),
+        })
+        .collect();
+    lines.sort_by(|a, b| a.time.total_cmp(&b.time));
+    Some(Lyrics {
+        lines,
+        synced: true,
+    })
 }
 
 impl Backend for Subsonic {
@@ -186,6 +254,7 @@ impl Backend for Subsonic {
                 track_count: a.song_count,
                 duration: a.duration,
                 cover: a.cover_art,
+                genre: a.genre.filter(|g| !g.is_empty()),
             }));
             // A hard stop in case a server ignores the offset.
             if count < PAGE || albums.len() > 500_000 {
@@ -282,6 +351,21 @@ impl Backend for Subsonic {
     fn scrobble(&self, track: &Track) {
         let _ = self.call("scrobble", &[("id", &track.id), ("submission", "true")]);
     }
+
+    fn lyrics(&self, track: &Track) -> Result<Option<Lyrics>> {
+        // OpenSubsonic servers (Navidrome among them) have synced lyrics;
+        // older ones only plain text looked up by artist and title.
+        if let Ok(response) = self.call("getLyricsBySongId", &[("id", &track.id)])
+            && let Some(list) = response.lyrics_list
+        {
+            return Ok(structured(list));
+        }
+        let response = self.call(
+            "getLyrics",
+            &[("artist", &track.artist), ("title", &track.title)],
+        )?;
+        Ok(response.lyrics.and_then(|l| Lyrics::parse(&l.value)))
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +393,29 @@ mod tests {
         assert_eq!(songs.len(), 1);
         assert_eq!(songs[0].duration, 201.0);
         assert_eq!(songs[0].suffix.as_deref(), Some("flac"));
+    }
+
+    #[test]
+    fn parses_audio_details_and_lyrics() {
+        let json = r#"{"subsonic-response":{"status":"ok","album":{"song":[{"id":"t1",
+            "title":"One","bitRate":1411,"samplingRate":44100,"bitDepth":16,"channelCount":2,
+            "genre":"Jazz","musicBrainzId":"8f3471b5-7e6a-48da-86a9-c1c07a0f47ae"}]}}}"#;
+        let envelope: Envelope = serde_json::from_str(json).unwrap();
+        let song = envelope.response.album.unwrap().song.remove(0);
+        let api = Subsonic::new("s", "http://x", "u", "p");
+        let track = api.track(song);
+        assert_eq!(track.quality(), "16 bit · 44.1 kHz · 1411 kbps");
+        assert_eq!(track.genre.as_deref(), Some("Jazz"));
+        assert!(track.mbid.is_some());
+
+        let json = r#"{"subsonic-response":{"status":"ok","lyricsList":{"structuredLyrics":[
+            {"synced":false,"line":[{"value":"plain"}]},
+            {"synced":true,"offset":-100,"line":[{"start":2000,"value":"b"},{"start":1000,"value":"a"}]}]}}}"#;
+        let envelope: Envelope = serde_json::from_str(json).unwrap();
+        let lyrics = structured(envelope.response.lyrics_list.unwrap()).unwrap();
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].text, "a");
+        assert!((lyrics.lines[0].time - 0.9).abs() < 1e-9);
     }
 
     #[test]

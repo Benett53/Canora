@@ -17,8 +17,9 @@ use egui::{Color32, Key, ViewportCommand};
 
 use crate::config::{Config, ServerConfig, ServerKind};
 use crate::covers::Covers;
+use crate::eq::EqShared;
 use crate::library::LocalLibrary;
-use crate::model::{Album, Artist, LOCAL_SOURCE, Track, artists_of};
+use crate::model::{Album, Artist, LOCAL_SOURCE, Lyrics, Matcher, Track, artists_of};
 use crate::player::{self, Command, PlayState, Snapshot};
 use crate::source::Registry;
 use crate::{remote, secrets, update};
@@ -53,6 +54,9 @@ pub struct SourceState {
     pub kind: SourceKind,
     pub albums: Load<Arc<Vec<Album>>>,
     pub artists: Arc<Vec<Artist>>,
+    /// Genres by number of albums, most common first.
+    pub genres: Arc<Vec<(String, usize)>>,
+    pub decades: Arc<Vec<u32>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -92,7 +96,9 @@ pub enum Action {
     Queue(Vec<Track>, Intent),
     Player(Command),
     ToggleQueue,
+    ToggleLyrics,
     RetryAlbums(usize),
+    Details(Track),
 }
 
 enum Job {
@@ -118,6 +124,10 @@ enum Job {
     Scanned(usize),
     SignedIn(Result<ServerConfig, String>),
     Folder(Option<PathBuf>),
+    Lyrics {
+        key: (String, String),
+        result: Result<Option<Lyrics>, String>,
+    },
 }
 
 /// Source index, order and identity of the album list a sorted copy was made from.
@@ -128,6 +138,33 @@ pub struct SearchState {
     pub sent: (String, String),
     pub tracks: Load<Vec<Track>>,
     pub changed: Instant,
+    pub genre: Option<String>,
+    pub decade: Option<u32>,
+    /// Albums and artists for the current query and filters.
+    pub found: Option<(FoundKey, Found)>,
+}
+
+/// Query, source, album list identity, genre and decade.
+pub type FoundKey = (String, usize, usize, Option<String>, Option<u32>);
+/// Matching albums and artists.
+pub type Found = (Arc<Vec<Album>>, Arc<Vec<Artist>>);
+
+impl SearchState {
+    pub fn filtered(&self) -> bool {
+        self.genre.is_some() || self.decade.is_some()
+    }
+
+    pub fn keeps(&self, genre: Option<&str>, year: u32) -> bool {
+        let genre_ok = match &self.genre {
+            Some(want) => genre.is_some_and(|g| g.eq_ignore_ascii_case(want)),
+            None => true,
+        };
+        let decade_ok = match self.decade {
+            Some(d) => year / 10 * 10 == d,
+            None => true,
+        };
+        genre_ok && decade_ok
+    }
 }
 
 #[derive(Default)]
@@ -177,6 +214,17 @@ pub struct App {
     pub picker: Option<&'static str>,
     instance_rx: Receiver<crate::instance::Request>,
     ctx: egui::Context,
+    pub eq: Arc<EqShared>,
+    /// When the page last changed, for its entrance.
+    pub view_since: Instant,
+    /// The playing track and when it became the playing one.
+    pub track_key: Option<(String, String)>,
+    pub track_since: Instant,
+    /// The room's backdrop and the one fading out behind it.
+    pub backdrop: Option<egui::TextureHandle>,
+    pub backdrop_prev: Option<(egui::TextureHandle, Instant)>,
+    pub lyrics: HashMap<(String, String), Load<Option<Arc<Lyrics>>>>,
+    pub details: Option<Track>,
 }
 
 impl App {
@@ -186,11 +234,19 @@ impl App {
         registry: Registry,
         local: Arc<LocalLibrary>,
         player: player::Handle,
+        eq: Arc<EqShared>,
         instance_rx: Receiver<crate::instance::Request>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         install_fonts(&ctx);
-        theme::apply(&ctx, theme::DEFAULT_ACCENT);
+        widgets::set_calm(config.reduce_motion);
+        let accent = if config.accent_from_cover {
+            theme::DEFAULT_ACCENT
+        } else {
+            let [r, g, b] = config.accent;
+            Color32::from_rgb(r, g, b)
+        };
+        theme::apply(&ctx, accent);
 
         let wake_ctx = ctx.clone();
         let covers = Covers::new(registry.clone(), move || wake_ctx.request_repaint());
@@ -222,6 +278,9 @@ impl App {
                 sent: Default::default(),
                 tracks: Load::Idle,
                 changed: Instant::now(),
+                genre: None,
+                decade: None,
+                found: None,
             },
             tracks: HashMap::new(),
             jobs_tx,
@@ -231,8 +290,8 @@ impl App {
             form: ServerForm::default(),
             folder_input: String::new(),
             updater,
-            accent: theme::DEFAULT_ACCENT,
-            applied_accent: theme::DEFAULT_ACCENT,
+            accent,
+            applied_accent: accent,
             sort: Sort::Artist,
             sorted: None,
             queue_open: false,
@@ -245,6 +304,14 @@ impl App {
             instance_rx,
             ctx,
             config,
+            eq,
+            view_since: Instant::now(),
+            track_key: None,
+            track_since: Instant::now(),
+            backdrop: None,
+            backdrop_prev: None,
+            lyrics: HashMap::new(),
+            details: None,
         };
         app.build_sources();
         app.rescan();
@@ -273,6 +340,8 @@ impl App {
             kind: SourceKind::Local,
             albums: Load::Idle,
             artists: Arc::default(),
+            genres: Arc::default(),
+            decades: Arc::default(),
         });
         for server in self.config.servers.clone() {
             self.add_source(&server);
@@ -301,6 +370,8 @@ impl App {
             kind: SourceKind::Server(server.kind),
             albums,
             artists: Arc::default(),
+            genres: Arc::default(),
+            decades: Arc::default(),
         });
     }
 
@@ -365,6 +436,7 @@ impl App {
 
     fn navigate(&mut self, view: View) {
         if self.view != view {
+            self.view_since = Instant::now();
             let previous = std::mem::replace(&mut self.view, view);
             self.back.push(previous);
             if self.back.len() > 40 {
@@ -447,10 +519,16 @@ impl App {
             Action::Back => {
                 if let Some(view) = self.back.pop() {
                     self.view = view;
+                    self.view_since = Instant::now();
                 }
             }
             Action::SelectSource(index) => {
                 if index < self.sources.len() {
+                    if index != self.source {
+                        self.view_since = Instant::now();
+                        self.search.genre = None;
+                        self.search.decade = None;
+                    }
                     self.source = index;
                     self.save_config();
                     if !matches!(self.sources[index].albums, Load::Ready(_) | Load::Loading) {
@@ -467,6 +545,15 @@ impl App {
             Action::Queue(tracks, intent) => self.queue_tracks(tracks, intent),
             Action::Player(command) => self.send(command),
             Action::ToggleQueue => self.queue_open = !self.queue_open,
+            Action::ToggleLyrics => {
+                self.config.show_lyrics = !self.config.show_lyrics;
+                self.dirty.get_or_insert_with(Instant::now);
+                if self.view != View::NowPlaying {
+                    self.config.show_lyrics = true;
+                    self.navigate(View::NowPlaying);
+                }
+            }
+            Action::Details(track) => self.details = Some(track),
             Action::RetryAlbums(index) => {
                 if let Some(source) = self.sources.get_mut(index) {
                     source.albums = Load::Idle;
@@ -524,6 +611,9 @@ impl App {
                     match result {
                         Ok(albums) => {
                             state.artists = Arc::new(artists_of(&albums));
+                            let (genres, decades) = facets(&albums);
+                            state.genres = Arc::new(genres);
+                            state.decades = Arc::new(decades);
                             state.albums = Load::Ready(Arc::new(albums));
                         }
                         Err(e) => state.albums = Load::Failed(e),
@@ -595,6 +685,13 @@ impl App {
                 }
                 Job::Folder(Some(path)) => self.add_folder(path),
                 Job::Folder(None) => {}
+                Job::Lyrics { key, result } => {
+                    let value = match result {
+                        Ok(lyrics) => Load::Ready(lyrics.map(Arc::new)),
+                        Err(e) => Load::Failed(e),
+                    };
+                    self.lyrics.insert(key, value);
+                }
             }
         }
     }
@@ -746,8 +843,124 @@ impl App {
         });
     }
 
+    /// Lyrics of the playing track, fetched on first need.
+    pub fn current_lyrics(&mut self) -> Option<&Load<Option<Arc<Lyrics>>>> {
+        let track = self.snap.current()?.clone();
+        let key = (track.source.clone(), track.id.clone());
+        let lookup = key.clone();
+        if !self.lyrics.contains_key(&key) {
+            let backend = self.registry.get(&track.source)?;
+            if self.lyrics.len() > 64 {
+                self.lyrics.clear();
+            }
+            self.lyrics.insert(key.clone(), Load::Loading);
+            self.spawn(move || Job::Lyrics {
+                result: backend.lyrics(&track),
+                key,
+            });
+        }
+        self.lyrics.get(&lookup)
+    }
+
+    pub fn set_accent_mode(&mut self, from_cover: bool, color: Option<[u8; 3]>) {
+        self.config.accent_from_cover = from_cover;
+        if let Some(c) = color {
+            self.config.accent = c;
+        }
+        self.dirty.get_or_insert_with(Instant::now);
+    }
+
+    pub fn set_calm(&mut self, calm: bool) {
+        self.config.reduce_motion = calm;
+        widgets::set_calm(calm);
+        theme::apply(&self.ctx, self.accent);
+        self.save_config();
+    }
+
+    pub fn set_eq_gain(&mut self, band: usize, db: f32) {
+        if band < self.config.eq_gains.len() {
+            self.eq.set_gain(band, db);
+            self.config.eq_gains = self.eq.gains();
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub fn set_eq_gains(&mut self, gains: [f32; 10]) {
+        self.eq.set_gains(gains);
+        self.config.eq_gains = self.eq.gains();
+        self.dirty.get_or_insert_with(Instant::now);
+    }
+
+    pub fn set_eq_enabled(&mut self, on: bool) {
+        self.eq.set_enabled(on);
+        self.config.eq_enabled = on;
+        self.save_config();
+    }
+
+    /// Albums and artists matching the query and filters, recomputed only
+    /// when one of them changes.
+    pub fn found(&mut self, query: &str) -> Found {
+        let source = self.current_source();
+        let Some(albums) = source.albums.ready().cloned() else {
+            return Default::default();
+        };
+        let key: FoundKey = (
+            query.to_string(),
+            self.source,
+            Arc::as_ptr(&albums) as usize,
+            self.search.genre.clone(),
+            self.search.decade,
+        );
+        if let Some((k, found)) = &self.search.found
+            && *k == key
+        {
+            return found.clone();
+        }
+        let matcher = Matcher::new(query);
+        let mut scored: Vec<(u32, &Album)> = albums
+            .iter()
+            .filter(|a| self.search.keeps(a.genre.as_deref(), a.year))
+            .filter_map(|a| {
+                if matcher.is_empty() {
+                    Some((0, a))
+                } else {
+                    matcher.score(&a.haystack()).map(|s| (s, a))
+                }
+            })
+            .collect();
+        // Stable: equal scores keep the source's order.
+        scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        let found: Vec<Album> = scored.into_iter().map(|(_, a)| a.clone()).collect();
+        let artists: Vec<Artist> = if matcher.is_empty() {
+            Vec::new()
+        } else {
+            let mut scored: Vec<(u32, &Artist)> = source
+                .artists
+                .iter()
+                .filter_map(|a| matcher.score(&crate::model::fold(&a.name)).map(|s| (s, a)))
+                .collect();
+            scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+            scored
+                .into_iter()
+                .take(16)
+                .map(|(_, a)| a.clone())
+                .collect()
+        };
+        let result: Found = (Arc::new(found), Arc::new(artists));
+        self.search.found = Some((key, result.clone()));
+        result
+    }
+
     fn follow_player(&mut self, ctx: &egui::Context) {
         self.snap = self.player.snapshot();
+        let key = self
+            .snap
+            .current()
+            .map(|t| (t.source.clone(), t.id.clone()));
+        if key != self.track_key {
+            self.track_key = key;
+            self.track_since = Instant::now();
+        }
         if let Some((n, message)) = &self.snap.error
             && *n != self.seen_error
         {
@@ -790,6 +1003,10 @@ impl App {
 
     fn follow_accent(&mut self, ctx: &egui::Context) {
         let target = match self.snap.current().cloned() {
+            _ if !self.config.accent_from_cover => {
+                let [r, g, b] = self.config.accent;
+                Color32::from_rgb(r, g, b)
+            }
             Some(track) => self
                 .covers
                 .ambience(&track.source, track.cover.as_deref())
@@ -811,6 +1028,7 @@ impl App {
     fn keyboard(&mut self, ctx: &egui::Context) {
         let typing = ctx.memory(|m| m.focused().is_some());
         let mut actions = Vec::new();
+        let mut close_details = false;
         ctx.input(|i| {
             if i.modifiers.command && i.key_pressed(Key::F) {
                 actions.push(Action::Navigate(View::Search));
@@ -836,10 +1054,20 @@ impl App {
                     (self.snap.position - 10.0).max(0.0),
                 )));
             }
-            if i.key_pressed(Key::Escape) && self.view == View::NowPlaying {
-                actions.push(Action::Back);
+            if i.key_pressed(Key::Escape) {
+                if self.details.is_some() {
+                    close_details = true;
+                } else if self.view == View::NowPlaying {
+                    actions.push(Action::Back);
+                }
+            }
+            if i.key_pressed(Key::L) && !i.modifiers.command {
+                actions.push(Action::ToggleLyrics);
             }
         });
+        if close_details {
+            self.details = None;
+        }
         for action in actions {
             self.apply(action);
         }
@@ -866,14 +1094,32 @@ impl App {
             self.toast = None;
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(200));
+        // Rises in, sinks out.
+        let (enter, leave) = if widgets::calm() {
+            (1.0, 1.0)
+        } else {
+            (
+                egui::emath::easing::cubic_out((age / 0.28).min(1.0)),
+                egui::emath::easing::cubic_in(((life - age) / 0.3).min(1.0)),
+            )
+        };
+        let shown = enter.min(leave);
+        if shown < 1.0 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         let message = message.clone();
         let error = *error;
         egui::Area::new(egui::Id::new("toast"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -110.0))
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(0.0, -110.0 + 14.0 * (1.0 - shown)),
+            )
             .interactable(false)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.multiply_opacity(shown);
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(0x22, 0x1F, 0x1C))
                     .stroke(egui::Stroke::new(
@@ -966,6 +1212,9 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
             app.apply(Action::PlayAlbum(album, Intent::Play));
         }
     }
+    if std::env::var("CANORA_DETAILS").is_ok() && app.details.is_none() {
+        app.details = app.snap.current().cloned();
+    }
     ctx.request_repaint_after(Duration::from_millis(100));
     if start.elapsed().as_secs_f32() > after {
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
@@ -985,6 +1234,26 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
         app.player.shutdown();
         std::process::exit(0);
     }
+}
+
+/// Genres by album count and the decades the albums come from.
+fn facets(albums: &[Album]) -> (Vec<(String, usize)>, Vec<u32>) {
+    let mut genres: HashMap<String, (String, usize)> = HashMap::new();
+    let mut decades = std::collections::BTreeSet::new();
+    for album in albums {
+        if let Some(g) = &album.genre {
+            genres
+                .entry(g.to_lowercase())
+                .or_insert_with(|| (g.clone(), 0))
+                .1 += 1;
+        }
+        if album.year >= 1900 {
+            decades.insert(album.decade());
+        }
+    }
+    let mut genres: Vec<(String, usize)> = genres.into_values().collect();
+    genres.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (genres, decades.into_iter().collect())
 }
 
 pub fn plural(n: usize, word: &str) -> String {
@@ -1025,6 +1294,13 @@ impl eframe::App for App {
         ) {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
+        if self.view == View::NowPlaying
+            && self.config.show_lyrics
+            && self.snap.state == PlayState::Playing
+        {
+            // Lines change on time; a tenth of a second is close enough.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let last = self.updater.last_check();
         if last != self.config.last_update_check {
             self.config.last_update_check = last;
@@ -1038,6 +1314,7 @@ impl eframe::App for App {
         debug_capture(self, &ctx);
         let mut actions = Vec::new();
         views::frame(self, ui, &mut actions);
+        views::details_window(self, &ctx);
         for action in actions {
             self.apply(action);
         }

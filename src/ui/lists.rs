@@ -7,7 +7,7 @@ use egui::{Align, CornerRadius, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
-use super::views::{self, RowExtra};
+use super::views::{self, Row, RowExtra};
 use super::widgets::{self, PillStyle};
 use super::{Action, App, Dialog, Edit, Intent, Load, Pick, SongSort, plural};
 use crate::mix::Seed;
@@ -170,6 +170,7 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
     ui.add_space(12.0);
 
+    let list = format!("songs {sort:?} {}", app.song_filter);
     let key: OrderKey = (
         source_id,
         Arc::as_ptr(&songs) as usize,
@@ -214,6 +215,11 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     true,
                     &play,
                     RowExtra::Plain,
+                    Row {
+                        list: &list,
+                        index: i,
+                        at: &|k| songs[order[k] as usize].clone(),
+                    },
                     actions,
                 );
             }
@@ -245,8 +251,15 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
             app,
             ui,
             rect,
-            playlist,
-            tracks.as_ref().ok().and_then(|t| t.as_deref()),
+            &playlist.source,
+            &playlist.name,
+            playlist.cover.as_deref(),
+            tracks
+                .as_ref()
+                .ok()
+                .and_then(|t| t.as_ref())
+                .map(|t| t.as_slice()),
+            true,
         );
         ui.add_space(30.0);
         ui.vertical(|ui| {
@@ -351,9 +364,9 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
     }
 
     let editable = playlist.editable;
-    let pointer = ui.input(|i| i.pointer.interact_pos());
-    let released = ui.input(|i| i.pointer.any_released());
     let mut list_top = None;
+    let clip = ui.available_rect_before_wrap();
+    let list = format!("playlist {}", playlist.id);
     egui::ScrollArea::vertical()
         .id_salt(("playlist", &playlist.id))
         .auto_shrink([false, false])
@@ -393,38 +406,46 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
                         RowExtra::Plain
                     };
                     let number = (i + 1).to_string();
-                    views::track_row(app, ui, track, &number, true, true, &play, extra, actions);
+                    let row = Row {
+                        list: &list,
+                        index: i,
+                        at: &|k| tracks[k].clone(),
+                    };
+                    views::track_row(
+                        app, ui, track, &number, true, true, &play, extra, row, actions,
+                    );
                 });
+            }
+            if app.dragging.is_some() {
+                views::scroll_at_edges(ui, clip);
             }
         });
 
-    // While a row is dragged, a line shows where it will land.
-    if let (Some(from), Some(top), Some(pos)) = (app.dragging, list_top, pointer) {
-        let to = (((pos.y - top) / ROW).round().max(0.0) as usize).min(tracks.len());
-        let clip = ui.clip_rect();
-        let y = (top + to as f32 * ROW).clamp(clip.top(), clip.bottom());
-        let x0 = ui.min_rect().left();
-        ui.painter().rect_filled(
-            Rect::from_min_max(pos2(x0, y - 1.0), pos2(clip.right() - 8.0, y + 1.0)),
-            CornerRadius::same(1),
-            accent,
-        );
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        if released {
-            app.dragging = None;
-            // Dropping below itself shifts everything up by one.
-            let to = if to > from { to - 1 } else { to };
-            if to != from {
-                actions.push(Action::EditPlaylist(playlist.clone(), Edit::Move(from, to)));
-            }
-        }
-    } else if released {
+    if let Some(from) = app.dragging
+        && let Some(to) = views::drop_line(ui, list_top, ROW, tracks.len(), clip, accent)
+    {
         app.dragging = None;
+        // Dropping below itself shifts everything up by one.
+        let to = if to > from { to - 1 } else { to };
+        if to != from {
+            actions.push(Action::EditPlaylist(playlist.clone(), Edit::Move(from, to)));
+        }
     }
 }
 
-/// Up to four different album covers of a playlist, or its own picture.
-fn mosaic(app: &mut App, ui: &Ui, rect: Rect, playlist: &Playlist, tracks: Option<&Vec<Track>>) {
+/// Up to four different album covers of some tracks, or one picture: `cover`
+/// or that of the first track.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mosaic(
+    app: &mut App,
+    ui: &Ui,
+    rect: Rect,
+    source: &str,
+    name: &str,
+    cover: Option<&str>,
+    tracks: Option<&[Track]>,
+    large: bool,
+) {
     let mut covers: Vec<&Option<String>> = Vec::new();
     if let Some(tracks) = tracks {
         for t in tracks {
@@ -437,15 +458,12 @@ fn mosaic(app: &mut App, ui: &Ui, rect: Rect, playlist: &Playlist, tracks: Optio
         }
     }
     if covers.len() < 4 {
-        let cover = playlist
-            .cover
-            .clone()
-            .or_else(|| tracks.and_then(|t| t.iter().find_map(|t| t.cover.clone())));
-        let tex = app
-            .covers
-            .get(&playlist.source, cover.as_deref(), true)
-            .or_else(|| app.covers.get(&playlist.source, cover.as_deref(), false));
-        widgets::cover(ui, rect, tex, &playlist.name, 10.0);
+        let cover = cover.or(covers.first().and_then(|c| c.as_deref()));
+        let tex = large
+            .then(|| app.covers.get(source, cover, true))
+            .flatten()
+            .or_else(|| app.covers.get(source, cover, false));
+        widgets::cover(ui, rect, tex, name, 10.0);
         return;
     }
     let half = rect.width() / 2.0;
@@ -474,17 +492,11 @@ fn mosaic(app: &mut App, ui: &Ui, rect: Rect, playlist: &Playlist, tracks: Optio
                 ..Default::default()
             },
         };
-        match app.covers.get(&playlist.source, cover.as_deref(), false) {
+        match app.covers.get(source, cover.as_deref(), false) {
             Some(tex) => egui::Image::new((tex, cell.size()))
                 .corner_radius(corners)
                 .paint_at(ui, cell),
-            None => widgets::wash(
-                ui.painter(),
-                cell,
-                &format!("{}{n}", playlist.name),
-                0.0,
-                1.0,
-            ),
+            None => widgets::wash(ui.painter(), cell, &format!("{name}{n}"), 0.0, 1.0),
         }
     }
 }
@@ -688,6 +700,7 @@ fn tile(
 
 /// The open dialog, if any; its answer becomes an action.
 pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let genres = app.current_source().genres.clone();
     let Some(dialog) = &mut app.dialog else {
         return;
     };
@@ -702,7 +715,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 .inner_margin(egui::Margin::same(24)),
         )
         .show(ctx, |ui| {
-            ui.set_width(380.0);
+            let wide = matches!(dialog, Dialog::Smart(_));
+            ui.set_width(if wide { 520.0 } else { 380.0 });
             match dialog {
                 Dialog::NewPlaylist { source, pick, name } => {
                     let count = match pick {
@@ -751,6 +765,18 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                         close = true;
                     }
                 }
+                Dialog::Smart(smart) => match super::home::smart_form(ui, smart, &genres, accent) {
+                    super::home::Answer::Wait => {}
+                    super::home::Answer::Cancel => close = true,
+                    super::home::Answer::Save => {
+                        actions.push(Action::SaveSmart(smart.clone()));
+                        close = true;
+                    }
+                    super::home::Answer::Delete => {
+                        actions.push(Action::DeleteSmart(smart.id.clone()));
+                        close = true;
+                    }
+                },
                 Dialog::Delete(playlist) => {
                     title(ui, "Delete playlist?");
                     ui.label(
@@ -791,7 +817,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     }
 }
 
-fn title(ui: &mut Ui, text: &str) {
+pub(super) fn title(ui: &mut Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
             .font(theme::serif(26.0))

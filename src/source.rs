@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::config::StreamQuality;
 use crate::mix::Seed;
-use crate::model::{Album, Lyrics, Playlist, Track};
+use crate::model::{Album, Liked, Lyrics, Playlist, Track};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -55,9 +55,36 @@ pub trait Backend: Send + Sync {
     fn delete_playlist(&self, _id: &str) -> Result<()> {
         Err("this source cannot delete playlists".into())
     }
+    /// The favourites, newest first where the source knows the order.
+    fn liked(&self) -> Result<Liked> {
+        Ok(Liked::default())
+    }
+    fn set_liked(&self, _what: &Favourite, _on: bool) -> Result<()> {
+        Err("this source has no favourites".into())
+    }
+    /// Artists who work with this one or their circle, closest first.
+    fn related(&self, _artist: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// Up to `count` tracks for the Auto DJ, none of them in `avoid`.
     fn mix(&self, _seed: &Seed, _count: usize, _avoid: &HashSet<String>) -> Result<Vec<Track>> {
         Err("this source has no Auto DJ".into())
+    }
+}
+
+/// Something that can be marked as a favourite.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Favourite {
+    Track(Box<Track>),
+    Album(Album),
+}
+
+impl Favourite {
+    pub fn source(&self) -> &str {
+        match self {
+            Self::Track(t) => &t.source,
+            Self::Album(a) => &a.source,
+        }
     }
 }
 

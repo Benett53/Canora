@@ -69,7 +69,8 @@ pub fn sign_in(
 mod live {
     use super::*;
     use crate::config::StreamQuality;
-    use crate::source::Registry;
+    use crate::model::Album;
+    use crate::source::{Favourite, Registry};
     use rodio::Source;
 
     fn env(name: &str) -> Option<String> {
@@ -182,6 +183,34 @@ mod live {
         backend.delete_playlist(&saved.id).expect("delete");
         let listed = backend.playlists().expect("playlists");
         assert!(!listed.iter().any(|p| p.id == saved.id), "still listed");
+
+        // Hearts go to the server and come back from it.
+        let song = songs[0].clone();
+        let album = Album {
+            id: song.album_id.clone(),
+            source: song.source.clone(),
+            ..Default::default()
+        };
+        let before = backend.liked().expect("favourites");
+        let hearts = [
+            Favourite::Track(Box::new(song.clone())),
+            Favourite::Album(album.clone()),
+        ];
+        for on in [true, false] {
+            for what in &hearts {
+                backend.set_liked(what, on).expect("set a favourite");
+            }
+            let liked = backend.liked().expect("favourites");
+            assert_eq!(liked.tracks.iter().any(|t| t.id == song.id), on);
+            assert_eq!(liked.albums.iter().any(|a| a.id == album.id), on);
+        }
+        for what in &hearts {
+            let was = match what {
+                Favourite::Track(t) => before.tracks.iter().any(|x| x.id == t.id),
+                Favourite::Album(a) => before.albums.iter().any(|x| x.id == a.id),
+            };
+            backend.set_liked(what, was).expect("restore a favourite");
+        }
     }
 
     #[test]

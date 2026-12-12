@@ -1,7 +1,9 @@
 //! The window: state, background jobs and the actions views trigger.
 
+mod home;
 mod icons;
 mod lists;
+mod picks;
 mod settings;
 mod theme;
 mod views;
@@ -19,11 +21,15 @@ use egui::{Color32, Key, ViewportCommand};
 use crate::config::{Config, ServerConfig, ServerKind};
 use crate::covers::Covers;
 use crate::eq::EqShared;
+use crate::history::History;
 use crate::library::LocalLibrary;
 use crate::mix::Seed;
-use crate::model::{Album, Artist, LOCAL_SOURCE, Lyrics, Matcher, Playlist, Track, artists_of};
+use crate::model::{
+    Album, Artist, LOCAL_SOURCE, Liked, Lyrics, Matcher, Playlist, Track, artists_of,
+};
 use crate::player::{self, Command, PlayState, Snapshot};
-use crate::source::Registry;
+use crate::smart::Smart;
+use crate::source::{Favourite, Registry};
 use crate::{remote, secrets, update};
 
 pub use theme::install_fonts;
@@ -63,6 +69,12 @@ pub struct SourceState {
 
 #[derive(Clone, PartialEq)]
 pub enum View {
+    Home,
+    Favourites,
+    /// A mix of the day or another list from Home.
+    Mix(picks::MixPage),
+    /// An automatic playlist, by id.
+    Smart(String),
     Albums,
     Artists,
     Artist(String),
@@ -100,6 +112,7 @@ pub enum Pick {
 pub enum Edit {
     Rename(String),
     Remove(usize),
+    RemoveAll(Vec<usize>),
     Move(usize, usize),
 }
 
@@ -115,6 +128,8 @@ pub enum Dialog {
         name: String,
     },
     Delete(Playlist),
+    /// The rules of an automatic playlist; new while the id is empty.
+    Smart(Box<Smart>),
 }
 
 /// The Auto DJ keeps the queue going with music like its seed.
@@ -170,6 +185,18 @@ pub enum Action {
     Ask(Dialog),
     StartDj(Seed),
     StopDj,
+    Like(Favourite, bool),
+    LikeArtist(String, bool),
+    LikeSelected,
+    RemoveSelected,
+    ClearSelection,
+    /// Songs picked for the listener, right away.
+    PlayForYou,
+    /// Different suggestions for today.
+    NewHome,
+    SaveSmart(Box<Smart>),
+    DeleteSmart(String),
+    Sleep(Option<player::Sleep>),
 }
 
 enum Job {
@@ -229,6 +256,24 @@ enum Job {
     Mix {
         generation: u64,
         start: bool,
+        result: Result<Vec<Track>, String>,
+    },
+    Liked {
+        source: String,
+        result: Result<Liked, String>,
+    },
+    LikeSaved {
+        what: Favourite,
+        on: bool,
+        result: Result<(), String>,
+    },
+    Home {
+        source: String,
+        result: Result<picks::Stored, String>,
+    },
+    Smart {
+        source: String,
+        id: String,
         result: Result<Vec<Track>, String>,
     },
 }
@@ -346,9 +391,26 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// A playlist row being dragged: its position.
     pub dragging: Option<usize>,
+    /// The same for the queue.
+    pub queue_drag: Option<usize>,
+    history: Arc<History>,
+    pub liked: HashMap<String, Load<picks::LikedSet>>,
+    /// Favourites shows albums instead of songs.
+    pub liked_albums: bool,
+    pub home: HashMap<String, Load<Arc<picks::Stored>>>,
+    home_busy: HashSet<String>,
+    lately: Option<picks::Lately>,
+    /// First item shown on each shelf of Home.
+    pub shelves: HashMap<String, usize>,
+    pub smart: Vec<Smart>,
+    pub smart_tracks: picks::SmartTracks,
+    pub selection: picks::Selection,
+    /// Artists close to the one whose page is open.
+    pub related: (String, Vec<String>),
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         config: Config,
@@ -356,6 +418,7 @@ impl App {
         local: Arc<LocalLibrary>,
         player: player::Handle,
         eq: Arc<EqShared>,
+        history: Arc<History>,
         instance_rx: Receiver<crate::instance::Request>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
@@ -405,7 +468,7 @@ impl App {
             covers,
             sources: Vec::new(),
             source: 0,
-            view: View::Albums,
+            view: View::Home,
             back: Vec::new(),
             query: String::new(),
             search: SearchState {
@@ -457,6 +520,18 @@ impl App {
             dj_generation: 0,
             dialog: None,
             dragging: None,
+            queue_drag: None,
+            history,
+            liked: HashMap::new(),
+            liked_albums: false,
+            home: HashMap::new(),
+            home_busy: HashSet::new(),
+            lately: None,
+            shelves: HashMap::new(),
+            smart: picks::load_smart(),
+            smart_tracks: HashMap::new(),
+            selection: Default::default(),
+            related: Default::default(),
         };
         app.build_sources();
         app.rescan();
@@ -545,6 +620,7 @@ impl App {
             });
         }
         self.load_playlists(index);
+        self.load_liked(index);
     }
 
     pub fn load_playlists(&mut self, index: usize) {
@@ -659,6 +735,7 @@ impl App {
             self.forget_local_songs();
         }
         if self.view != view {
+            self.selection = Default::default();
             self.view_since = Instant::now();
             let previous = std::mem::replace(&mut self.view, view);
             self.back.push(previous);
@@ -673,6 +750,24 @@ impl App {
         if let View::Playlist(playlist) = &self.view {
             let playlist = playlist.clone();
             self.request_playlist(&playlist, None);
+        }
+        self.arrived();
+    }
+
+    /// What a page needs when it opens, also on the way back to it.
+    fn arrived(&mut self) {
+        match self.view.clone() {
+            View::Home => self.check_home(),
+            View::Smart(id) => self.request_smart(&id),
+            View::Artist(name) if self.related.0 != name => {
+                let names = self
+                    .registry
+                    .get(&self.current_source().id)
+                    .map(|b| b.related(&name))
+                    .unwrap_or_default();
+                self.related = (name, names);
+            }
+            _ => {}
         }
     }
 
@@ -751,7 +846,7 @@ impl App {
             | Action::PlayArtist(_, i)
             | Action::Queue(_, i)
             | Action::PlayPlaylist(_, i) => matches!(i, Intent::Play | Intent::Shuffle),
-            Action::PlayTracks(..) | Action::Player(Command::Clear) => true,
+            Action::PlayTracks(..) | Action::PlayForYou | Action::Player(Command::Clear) => true,
             _ => false,
         };
         if replaces_queue && self.dj.is_some() {
@@ -772,6 +867,8 @@ impl App {
                     }
                     self.view = view;
                     self.view_since = Instant::now();
+                    self.selection = Default::default();
+                    self.arrived();
                 }
             }
             Action::SelectSource(index) => {
@@ -788,10 +885,20 @@ impl App {
                     }
                     if !matches!(
                         self.view,
-                        View::Albums | View::Artists | View::Search | View::Songs | View::AutoDj
+                        View::Home
+                            | View::Favourites
+                            | View::Smart(_)
+                            | View::Albums
+                            | View::Artists
+                            | View::Search
+                            | View::Songs
+                            | View::AutoDj
                     ) {
-                        self.navigate(View::Albums);
+                        self.navigate(View::Home);
                     }
+                    self.selection = Default::default();
+                    self.related = Default::default();
+                    self.arrived();
                 }
             }
             Action::PlayAlbum(album, intent) => self.request_tracks(&album, Some(intent)),
@@ -870,6 +977,19 @@ impl App {
                     self.notify("Auto DJ stopped".into(), false);
                 }
             }
+            Action::Like(what, on) => self.like(what, on),
+            Action::LikeArtist(name, on) => self.like_artist(&name, on),
+            Action::LikeSelected => self.like_selected(),
+            Action::RemoveSelected => self.remove_selected(),
+            Action::ClearSelection => self.selection = Default::default(),
+            Action::PlayForYou => {
+                let tracks = self.for_you();
+                self.queue_tracks(tracks, Intent::Play);
+            }
+            Action::NewHome => self.make_home(true),
+            Action::SaveSmart(smart) => self.save_smart(*smart),
+            Action::DeleteSmart(id) => self.delete_smart(&id),
+            Action::Sleep(sleep) => self.set_sleep(sleep),
         }
     }
 
@@ -1012,6 +1132,13 @@ impl App {
                     return;
                 }
                 tracks.remove(i);
+            }
+            Edit::RemoveAll(rows) => {
+                let mut i = 0;
+                tracks.retain(|_| {
+                    i += 1;
+                    !rows.contains(&(i - 1))
+                });
             }
             Edit::Move(from, to) => {
                 if from >= tracks.len() || from == to {
@@ -1183,6 +1310,9 @@ impl App {
                         }
                         Err(e) => state.albums = Load::Failed(e),
                     }
+                    if self.view == View::Home {
+                        self.check_home();
+                    }
                 }
                 Job::Tracks {
                     source,
@@ -1335,6 +1465,10 @@ impl App {
                     start,
                     result,
                 } => self.mixed(generation, start, result),
+                Job::Liked { source, result } => self.liked_loaded(source, result),
+                Job::LikeSaved { what, on, result } => self.like_saved(what, on, result),
+                Job::Home { source, result } => self.home_made(source, result),
+                Job::Smart { source, id, result } => self.smart_picked(source, id, result),
             }
         }
     }
@@ -1545,6 +1679,9 @@ impl App {
         self.playlist_tracks.retain(|(source, _), _| source != id);
         self.playlists.remove(id);
         self.songs.remove(id);
+        self.liked.remove(id);
+        self.smart_tracks.retain(|(source, _), _| source != id);
+        self.forget_home(id);
         if self.dj.as_ref().is_some_and(|d| d.source == id) {
             self.dj = None;
         }
@@ -1806,6 +1943,8 @@ impl App {
             if i.key_pressed(Key::Escape) {
                 if self.details.is_some() {
                     close_details = true;
+                } else if !self.selection.rows.is_empty() {
+                    actions.push(Action::ClearSelection);
                 } else if self.view == View::NowPlaying {
                     actions.push(Action::Back);
                 }
@@ -1950,13 +2089,37 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
             }
             app.view = match view.as_str() {
                 "songs" => View::Songs,
+                "home" => View::Home,
+                "favourites" => View::Favourites,
+                v if v.starts_with("mix:") || v.starts_with("smart:") => {
+                    let n: usize = v
+                        .split(':')
+                        .nth(1)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
+                    let source = app.current_source().id.clone();
+                    let mix = match app.home.get(&source) {
+                        Some(Load::Ready(s)) => s.home.mixes.get(n).cloned(),
+                        _ => None,
+                    };
+                    match (v.starts_with("mix:"), mix, app.smart.get(n)) {
+                        (true, Some(mix), _) => View::Mix(picks::MixPage {
+                            label: "Mix of the day",
+                            mix: Arc::new(mix),
+                        }),
+                        (false, _, Some(smart)) => View::Smart(smart.id.clone()),
+                        _ => View::Home,
+                    }
+                }
                 "dj" => View::AutoDj,
                 v if v.starts_with("playlist:") => app.view.clone(),
                 "artists" => View::Artists,
+                v if v.starts_with("artist:") => View::Artist(v[7..].to_string()),
                 "nowplaying" => View::NowPlaying,
                 "settings" => View::Settings,
                 _ => View::Albums,
             };
+            app.arrived();
         }
         if std::env::var("CANORA_QUEUE").is_ok() {
             app.queue_open = true;
@@ -2025,7 +2188,8 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
 
 /// Development aid: `CANORA_SCRIPT` plays mouse input into the window, as
 /// `seconds verb x y` steps separated by `;`. Verbs: move, left, right,
-/// down, up. Only this window sees the events.
+/// down, up, ctrl or shift for a left click with that key, and wheel, which
+/// scrolls by x and y where the pointer is. Only this window sees the events.
 #[cfg(debug_assertions)]
 fn debug_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::{Mutex, OnceLock};
@@ -2057,8 +2221,23 @@ fn debug_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
     let Some((_, verb, pos)) = steps.pop_front() else {
         return;
     };
+    let modifiers = match verb.as_str() {
+        "ctrl" => egui::Modifiers::COMMAND,
+        "shift" => egui::Modifiers::SHIFT,
+        _ => egui::Modifiers::NONE,
+    };
+    raw.events.push(egui::Event::ModifiersChanged(modifiers));
+    if verb == "wheel" {
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: pos.to_vec2(),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        });
+        return;
+    }
     let (button, presses): (_, &[bool]) = match verb.as_str() {
-        "left" => (egui::PointerButton::Primary, &[true, false]),
+        "left" | "ctrl" | "shift" => (egui::PointerButton::Primary, &[true, false]),
         "right" => (egui::PointerButton::Secondary, &[true, false]),
         "down" => (egui::PointerButton::Primary, &[true]),
         "up" => (egui::PointerButton::Primary, &[false]),
@@ -2070,7 +2249,7 @@ fn debug_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
             pos,
             button,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         });
     }
 }

@@ -2,15 +2,20 @@
 
 mod config;
 mod covers;
+mod discover;
 mod eq;
+mod fade;
+mod history;
 mod instance;
 mod library;
+mod loudness;
 mod m3u;
 mod mix;
 mod model;
 mod player;
 mod remote;
 mod secrets;
+mod smart;
 mod source;
 mod ui;
 mod update;
@@ -106,7 +111,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Canora")
         .with_app_id("canora")
-        .with_inner_size([1320.0, 840.0])
+        .with_inner_size(window_size())
         .with_min_inner_size([980.0, 640.0]);
     if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/icon-256.png")) {
         let icon = icon.to_rgba8();
@@ -131,6 +136,7 @@ fn main() -> eframe::Result<()> {
             let ctx = cc.egui_ctx.clone();
             let wake = move || ctx.request_repaint();
             let eq = eq::EqShared::new(config.eq_enabled, config.eq_gains);
+            let history = history::History::load(config.keep_history);
             let player = player::spawn(
                 registry.clone(),
                 player::Options {
@@ -140,14 +146,29 @@ fn main() -> eframe::Result<()> {
                     quality: config.quality,
                     scrobble: config.scrobble,
                     eq: eq.clone(),
+                    even_volume: config.even_volume,
+                    crossfade: config.crossfade,
+                    history: history.clone(),
                 },
                 wake.clone(),
             );
             let (tx, rx) = std::sync::mpsc::channel();
             instance::serve(listener, player.clone(), tx, wake);
             Ok(Box::new(ui::App::new(
-                cc, config, registry, local, player, eq, rx,
+                cc, config, registry, local, player, eq, history, rx,
             )))
         }),
     )
+}
+
+/// Debug builds take another size from `CANORA_SIZE`, as `1320x840`.
+fn window_size() -> [f32; 2] {
+    #[cfg(debug_assertions)]
+    if let Ok(size) = std::env::var("CANORA_SIZE")
+        && let Some((w, h)) = size.split_once('x')
+        && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+    {
+        return [w, h];
+    }
+    [1320.0, 840.0]
 }

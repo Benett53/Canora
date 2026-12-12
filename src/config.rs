@@ -119,6 +119,15 @@ pub struct Config {
     pub reduce_motion: bool,
     /// Now playing shows lyrics instead of the queue.
     pub show_lyrics: bool,
+    /// Play every track equally loud.
+    pub even_volume: bool,
+    /// Seconds tracks overlap; `0` is off.
+    pub crossfade: u32,
+    /// Keep a listening history for the suggestions.
+    pub keep_history: bool,
+    pub favourite_artists: Vec<String>,
+    /// The question about liked artists on Home was answered or closed.
+    pub taste_asked: bool,
 }
 
 impl Default for Config {
@@ -142,6 +151,11 @@ impl Default for Config {
             accent: [0xD9, 0xA5, 0x5B],
             reduce_motion: false,
             show_lyrics: false,
+            even_volume: true,
+            crossfade: 0,
+            keep_history: true,
+            favourite_artists: Vec::new(),
+            taste_asked: false,
         }
     }
 }
@@ -162,6 +176,7 @@ impl Config {
             }
         }
         config.volume = config.volume.clamp(0.0, 1.0);
+        config.crossfade = config.crossfade.min(12);
         for g in &mut config.eq_gains {
             *g = if g.is_finite() {
                 g.clamp(-crate::eq::RANGE, crate::eq::RANGE)

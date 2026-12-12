@@ -254,13 +254,62 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                         .font(theme::sans(12.0))
                         .color(FAINT),
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
+                ui.label(RichText::new("Crossfade").font(theme::sans(12.5)).color(DIM));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    for seconds in [0, 2, 4, 6, 8, 12] {
+                        let label = if seconds == 0 { "Off".to_string() } else { format!("{seconds} s") };
+                        if widgets::chip(ui, &label, app.config.crossfade == seconds, accent).clicked() {
+                            app.config.crossfade = seconds;
+                            actions.push(Action::Player(Command::Crossfade(seconds)));
+                            app.save_config();
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Songs overlap by this much. Tracks that follow each other on an album still run through without a gap.")
+                        .font(theme::sans(12.0))
+                        .color(FAINT),
+                );
+                ui.add_space(12.0);
+                let mut even = app.config.even_volume;
+                if ui
+                    .checkbox(&mut even, "Play all songs equally loud")
+                    .on_hover_text("Uses ReplayGain where files or the server have it, and measures other local files. From the next song on.")
+                    .changed()
+                {
+                    app.config.even_volume = even;
+                    actions.push(Action::Player(Command::EvenVolume(even)));
+                    app.save_config();
+                }
                 let mut scrobble = app.config.scrobble;
                 if ui.checkbox(&mut scrobble, "Report played tracks to the server (play counts, scrobbling)").changed() {
                     app.config.scrobble = scrobble;
                     actions.push(Action::Player(Command::Scrobble(scrobble)));
                     app.save_config();
                 }
+            });
+
+            // Suggestions.
+            card(ui, "Suggestions", "Home picks music by what you play and skip. All of it stays on this computer.", |ui| {
+                let mut keep = app.config.keep_history;
+                if ui.checkbox(&mut keep, "Remember what I play and skip").changed() {
+                    app.set_history(keep);
+                }
+                let count = app.history_len();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{count} {} remembered", super::plural(count, "song")))
+                            .font(theme::sans(12.5))
+                            .color(DIM),
+                    );
+                    ui.add_space(8.0);
+                    if count > 0 && widgets::chip(ui, "Clear history", false, accent).clicked() {
+                        app.clear_history();
+                    }
+                });
             });
 
             // Equaliser.

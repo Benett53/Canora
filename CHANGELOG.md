@@ -1,12 +1,18 @@
 # Changelog
 
-## 0.3.1
+## 0.4.0
 
-- Buttons on track rows: add to queue, and a menu with the same entries as a right click.
-- Menu button on albums and artists.
-- "Add to playlist" button on album pages, in Now playing and in the player bar.
-- Right-click menus for artists, the queue, "Up next", Now playing and the player bar.
-- "Go to album" in the track menu; whole artists can be added to a playlist.
+- Home page with suggestions from the library: daily mixes, songs not heard yet, artists and albums to try, rediscover, on repeat, recently played and added. Based on plays, skips, favourites and collaborations; computed locally.
+- Favourites for tracks and albums, synced with Subsonic and Jellyfin; favourite artists.
+- Automatic playlists filled by rules.
+- Select several tracks with Ctrl or Shift, then play, queue, add to a playlist, favourite or remove them together.
+- Queue can be reordered by dragging.
+- Equal loudness through ReplayGain, or by measuring local files without it.
+- Crossfade (2–12 s) and sleep timer.
+- Related artists on artist pages; artist mixes follow collaborations instead of the genre alone.
+- Visible buttons on track rows, albums and artists for the queue, playlists and the menu; right-click menus everywhere.
+- Fixed: missing years for MP3 files with an ID3v2.3 recording date that includes the month.
+- Fixed: several genres in one tag were shown as one.
 
 ## 0.3.0
 

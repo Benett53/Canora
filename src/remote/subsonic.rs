@@ -10,8 +10,8 @@ use std::collections::HashSet;
 
 use crate::config::{StreamQuality, random_hex};
 use crate::mix::{self, Rng, Seed};
-use crate::model::{Album, LyricLine, Lyrics, Playlist, Track, parse_date};
-use crate::source::{self, Backend, MediaInput, Result, StreamReader, encode};
+use crate::model::{Album, Liked, LyricLine, Lyrics, Playlist, Track, parse_date};
+use crate::source::{self, Backend, Favourite, MediaInput, Result, StreamReader, encode};
 
 /// Song ids per request when a playlist is written; keeps URLs short.
 const IDS_PER_CALL: usize = 100;
@@ -44,6 +44,22 @@ struct Response {
     similar_songs: Option<SongList>,
     playlists: Option<PlaylistList>,
     playlist: Option<ApiPlaylist>,
+    starred2: Option<Starred>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Starred {
+    album: Vec<ApiAlbum>,
+    song: Vec<ApiSong>,
+}
+
+/// OpenSubsonic; dB relative to -18 LUFS.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ReplayGain {
+    track_gain: Option<f64>,
+    track_peak: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -123,6 +139,7 @@ struct ApiAlbum {
     duration: f64,
     year: u32,
     genre: Option<String>,
+    starred: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -158,6 +175,9 @@ struct ApiSong {
     channel_count: u32,
     music_brainz_id: Option<String>,
     created: Option<String>,
+    starred: Option<String>,
+    play_count: u32,
+    replay_gain: Option<ReplayGain>,
 }
 
 impl Subsonic {
@@ -212,8 +232,26 @@ impl Subsonic {
         self.call("ping", &[]).map(|_| ())
     }
 
+    fn album(&self, a: ApiAlbum) -> Album {
+        Album {
+            id: a.id,
+            source: self.source.clone(),
+            title: a.name,
+            artist: a.artist,
+            year: a.year,
+            track_count: a.song_count,
+            duration: a.duration,
+            cover: a.cover_art,
+            genre: a.genre.filter(|g| !g.is_empty()),
+        }
+    }
+
     fn track(&self, song: ApiSong) -> Track {
+        let gain = song.replay_gain.unwrap_or_default();
         Track {
+            plays: song.play_count,
+            gain: gain.track_gain,
+            peak: gain.track_peak,
             id: song.id,
             source: self.source.clone(),
             title: song.title,
@@ -318,17 +356,7 @@ impl Backend for Subsonic {
                 .unwrap_or_default()
                 .album;
             let count = page.len();
-            albums.extend(page.into_iter().map(|a| Album {
-                id: a.id,
-                source: self.source.clone(),
-                title: a.name,
-                artist: a.artist,
-                year: a.year,
-                track_count: a.song_count,
-                duration: a.duration,
-                cover: a.cover_art,
-                genre: a.genre.filter(|g| !g.is_empty()),
-            }));
+            albums.extend(page.into_iter().map(|a| self.album(a)));
             // A hard stop in case a server ignores the offset.
             if count < PAGE || albums.len() > 500_000 {
                 break;
@@ -539,6 +567,27 @@ impl Backend for Subsonic {
         }))
     }
 
+    fn liked(&self) -> Result<Liked> {
+        let starred = self.call("getStarred2", &[])?.starred2.unwrap_or_default();
+        let (mut albums, mut songs) = (starred.album, starred.song);
+        // ISO dates sort as text.
+        albums.sort_by(|a, b| b.starred.cmp(&a.starred));
+        songs.sort_by(|a, b| b.starred.cmp(&a.starred));
+        Ok(Liked {
+            tracks: songs.into_iter().map(|s| self.track(s)).collect(),
+            albums: albums.into_iter().map(|a| self.album(a)).collect(),
+        })
+    }
+
+    fn set_liked(&self, what: &Favourite, on: bool) -> Result<()> {
+        let param = match what {
+            Favourite::Track(t) => ("id", t.id.as_str()),
+            Favourite::Album(a) => ("albumId", a.id.as_str()),
+        };
+        self.call(if on { "star" } else { "unstar" }, &[param])
+            .map(|_| ())
+    }
+
     fn delete_playlist(&self, id: &str) -> Result<()> {
         self.call("deletePlaylist", &[("id", id)]).map(|_| ())
     }
@@ -626,7 +675,10 @@ pub fn main_genre(tracks: &[Track]) -> Option<String> {
     let mut counts: std::collections::HashMap<String, (String, usize)> = Default::default();
     for t in tracks {
         if let Some(g) = &t.genre {
-            counts.entry(g.to_lowercase()).or_insert_with(|| (g.clone(), 0)).1 += 1;
+            counts
+                .entry(g.to_lowercase())
+                .or_insert_with(|| (g.clone(), 0))
+                .1 += 1;
         }
     }
     counts.into_values().max_by_key(|(_, n)| *n).map(|(g, _)| g)

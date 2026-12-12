@@ -10,8 +10,8 @@ use serde::Deserialize;
 
 use crate::config::StreamQuality;
 use crate::mix::{self, Rng, Seed};
-use crate::model::{Album, LyricLine, Lyrics, Playlist, Track, parse_date};
-use crate::source::{self, Backend, MediaInput, Result, StreamReader, encode};
+use crate::model::{Album, Liked, LyricLine, Lyrics, Playlist, Track, parse_date};
+use crate::source::{self, Backend, Favourite, MediaInput, Result, StreamReader, encode};
 
 /// Fields a track needs for its details and the Auto DJ.
 const TRACK_FIELDS: &str = "MediaSources,Genres,ProviderIds,DateCreated";
@@ -38,6 +38,8 @@ struct Items {
 #[serde(default, rename_all = "PascalCase")]
 struct Item {
     id: String,
+    #[serde(rename = "Type")]
+    kind: String,
     name: String,
     album: String,
     album_id: String,
@@ -56,6 +58,15 @@ struct Item {
     provider_ids: std::collections::HashMap<String, String>,
     date_created: Option<String>,
     media_type: Option<String>,
+    user_data: UserData,
+    /// dB relative to -18 LUFS, from Jellyfin's own analysis or the tags.
+    normalization_gain: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct UserData {
+    play_count: u32,
 }
 
 #[derive(Deserialize, Default)]
@@ -210,6 +221,27 @@ impl Jellyfin {
         ))?)
     }
 
+    fn album(&self, item: Item) -> Album {
+        Album {
+            cover: item
+                .image_tags
+                .contains_key("Primary")
+                .then(|| item.id.clone()),
+            id: item.id,
+            source: self.source.clone(),
+            title: item.name,
+            artist: if item.album_artist.is_empty() {
+                item.artists.join(", ")
+            } else {
+                item.album_artist
+            },
+            year: item.production_year,
+            track_count: item.child_count,
+            duration: item.run_time_ticks as f64 / TICKS_PER_SECOND,
+            genre: item.genres.into_iter().next(),
+        }
+    }
+
     fn track(&self, item: Item) -> Track {
         let cover = if item.album_primary_image_tag.is_some() && !item.album_id.is_empty() {
             Some(item.album_id.clone())
@@ -255,6 +287,9 @@ impl Jellyfin {
             cover,
             format: item.container,
             added: item.date_created.as_deref().map_or(0, parse_date),
+            plays: item.user_data.play_count,
+            gain: item.normalization_gain,
+            peak: None,
         }
     }
 
@@ -268,7 +303,11 @@ impl Jellyfin {
         let url = format!("{}{path}", self.base);
         let auth = auth_header(&self.device_id, Some(&self.token));
         let result = match (method, body) {
-            ("DELETE", _) => self.agent.delete(&url).header("Authorization", &auth).call(),
+            ("DELETE", _) => self
+                .agent
+                .delete(&url)
+                .header("Authorization", &auth)
+                .call(),
             (_, Some(body)) => self
                 .agent
                 .post(&url)
@@ -322,26 +361,7 @@ impl Backend for Jellyfin {
                 albums.len()
             ))?;
             let count = page.items.len();
-            albums.extend(page.items.into_iter().map(|item| {
-                Album {
-                    cover: item
-                        .image_tags
-                        .contains_key("Primary")
-                        .then(|| item.id.clone()),
-                    id: item.id,
-                    source: self.source.clone(),
-                    title: item.name,
-                    artist: if item.album_artist.is_empty() {
-                        item.artists.join(", ")
-                    } else {
-                        item.album_artist
-                    },
-                    year: item.production_year,
-                    track_count: item.child_count,
-                    duration: item.run_time_ticks as f64 / TICKS_PER_SECOND,
-                    genre: item.genres.into_iter().next(),
-                }
-            }));
+            albums.extend(page.items.into_iter().map(|i| self.album(i)));
             if count < PAGE || albums.len() >= page.total_record_count || albums.len() > 500_000 {
                 break;
             }
@@ -437,8 +457,7 @@ impl Backend for Jellyfin {
             ))?;
             let count = page.items.len();
             tracks.extend(page.items.into_iter().map(|i| self.track(i)));
-            if count < PAGE || tracks.len() >= page.total_record_count || tracks.len() > 1_000_000
-            {
+            if count < PAGE || tracks.len() >= page.total_record_count || tracks.len() > 1_000_000 {
                 break;
             }
         }
@@ -519,6 +538,37 @@ impl Backend for Jellyfin {
             .cloned()
             .collect();
         Ok(self.summary(id, name, &kept))
+    }
+
+    fn liked(&self) -> Result<Liked> {
+        let items = self.items(&format!(
+            "IncludeItemTypes=Audio,MusicAlbum&Filters=IsFavorite&SortBy=SortName\
+             &Fields=ChildCount,{TRACK_FIELDS}&Limit=5000"
+        ))?;
+        let mut liked = Liked::default();
+        for item in items.items {
+            if item.kind == "MusicAlbum" {
+                liked.albums.push(self.album(item));
+            } else {
+                liked.tracks.push(self.track(item));
+            }
+        }
+        Ok(liked)
+    }
+
+    fn set_liked(&self, what: &Favourite, on: bool) -> Result<()> {
+        let id = match what {
+            Favourite::Track(t) => &t.id,
+            Favourite::Album(a) => &a.id,
+        };
+        // The older of the two addresses; every version still answers it.
+        let path = format!(
+            "/Users/{}/FavoriteItems/{}",
+            encode(&self.user_id),
+            encode(id)
+        );
+        self.send(if on { "POST" } else { "DELETE" }, &path, None)
+            .map(|_| ())
     }
 
     fn delete_playlist(&self, id: &str) -> Result<()> {

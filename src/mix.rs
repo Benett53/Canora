@@ -42,7 +42,7 @@ impl Rng {
         Self(u64::from_le_bytes(crate::config::random_bytes()))
     }
 
-    #[cfg(test)]
+    /// The same numbers every time, for picks that hold for a day.
     pub fn seeded(seed: u64) -> Self {
         Self(seed)
     }
@@ -71,6 +71,18 @@ pub struct Candidate<'a> {
 /// repeats. The same artist does not play twice in a row, and no artist
 /// takes more than a third of a batch, as long as there is enough else.
 pub fn choose(candidates: &[Candidate<'_>], count: usize, rng: &mut Rng) -> Vec<usize> {
+    choose_spread(candidates, count, (count / 3).max(2), true, rng)
+}
+
+/// [`choose`] with at most `limit` per artist. With `fill` the limit gives
+/// way when there is not enough else.
+pub fn choose_spread(
+    candidates: &[Candidate<'_>],
+    count: usize,
+    limit: usize,
+    fill: bool,
+    rng: &mut Rng,
+) -> Vec<usize> {
     if count == 0 {
         return Vec::new();
     }
@@ -81,19 +93,23 @@ pub fn choose(candidates: &[Candidate<'_>], count: usize, rng: &mut Rng) -> Vec<
         .filter(|(_, c)| c.weight > 0.0)
         .map(|(i, c)| (rng.unit().ln() / c.weight, i))
         .collect();
-    let pool = (count * 6).max(24).min(keyed.len());
+    let pool = if fill {
+        (count * 6).max(24).min(keyed.len())
+    } else {
+        keyed.len()
+    };
     if pool < keyed.len() {
         keyed.select_nth_unstable_by(pool, |a, b| b.0.total_cmp(&a.0));
         keyed.truncate(pool);
     }
     keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let limit = (count / 3).max(2);
     let mut chosen = Vec::with_capacity(count);
     let mut taken = vec![false; keyed.len()];
     let mut per_artist: std::collections::HashMap<String, usize> = Default::default();
     let mut last: Option<String> = None;
-    for strict in [true, false] {
+    // Again from the top for those that only came too soon after themselves.
+    for strict in [true, true, true, !fill] {
         for (n, &(_, i)) in keyed.iter().enumerate() {
             if chosen.len() == count {
                 break;
@@ -154,7 +170,10 @@ pub fn likeness(seed: &Track, id: &str, artist: &str, genre: Option<&str>, year:
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         _ => false,
     };
-    let same_artist = seed.artist.eq_ignore_ascii_case(artist);
+    let theirs = crate::discover::people(artist, "");
+    let same_artist = crate::discover::people(&seed.artist, &seed.title)
+        .iter()
+        .any(|a| theirs.iter().any(|b| a.eq_ignore_ascii_case(b)));
     let near = seed.year > 0 && year > 0 && seed.year.abs_diff(year) <= 6;
     let mut weight = 0.0;
     if same_genre {
@@ -175,7 +194,13 @@ pub fn likeness(seed: &Track, id: &str, artist: &str, genre: Option<&str>, year:
 
 /// [`likeness`] of a whole track.
 pub fn like(seed: &Track, track: &Track) -> f64 {
-    likeness(seed, &track.id, &track.artist, track.genre.as_deref(), track.year)
+    likeness(
+        seed,
+        &track.id,
+        &track.artist,
+        track.genre.as_deref(),
+        track.year,
+    )
 }
 
 #[cfg(test)]

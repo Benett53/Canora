@@ -35,6 +35,14 @@ pub enum Icon {
     Trash,
     More,
     AddTo,
+    Home,
+    Heart,
+    HeartLine,
+    /// Automatic playlists.
+    Sparkle,
+    Moon,
+    Forward,
+    Check,
 }
 
 struct Canvas<'a> {
@@ -322,6 +330,59 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 c.circle(x, 0.5, 0.085);
             }
         }
+        Icon::Home => {
+            c.line(&[(0.1, 0.5), (0.5, 0.14), (0.9, 0.5)], W);
+            c.line(&[(0.22, 0.42), (0.22, 0.86), (0.78, 0.86), (0.78, 0.42)], W);
+            c.line(&[(0.42, 0.86), (0.42, 0.6), (0.58, 0.6), (0.58, 0.86)], W);
+        }
+        Icon::Heart | Icon::HeartLine => {
+            // Starts at the tip below, from where all of the outline is seen.
+            let points: Vec<(f32, f32)> = (0..=40)
+                .map(|i| {
+                    let t = std::f32::consts::PI + i as f32 / 40.0 * std::f32::consts::TAU;
+                    let x = 16.0 * t.sin().powi(3);
+                    let y = 13.0 * t.cos()
+                        - 5.0 * (2.0 * t).cos()
+                        - 2.0 * (3.0 * t).cos()
+                        - (4.0 * t).cos();
+                    (0.5 + x * 0.025, 0.46 - y * 0.025)
+                })
+                .collect();
+            if icon == Icon::Heart {
+                c.fill(&points[..40]);
+            } else {
+                c.line(&points, W);
+            }
+        }
+        Icon::Sparkle => {
+            for (x, y, r) in [(0.42, 0.56, 0.36), (0.8, 0.22, 0.17)] {
+                let n = 0.24 * r;
+                c.fill(&[(x, y - r), (x + n, y), (x, y + r), (x - n, y)]);
+                c.fill(&[(x - r, y), (x, y - n), (x + r, y), (x, y + n)]);
+            }
+        }
+        Icon::Moon => {
+            // A circle with a smaller one cut out of its upper right.
+            use std::f32::consts::{FRAC_PI_4, TAU};
+            let arc = |x: f32, y: f32, r: f32, from: f32, to: f32| {
+                (0..=20).map(move |i| {
+                    let a = from + (to - from) * i as f32 / 20.0;
+                    (x + r * a.cos(), y + r * a.sin())
+                })
+            };
+            let outer = arc(0.46, 0.54, 0.36, 0.907 - FRAC_PI_4, TAU - 0.907 - FRAC_PI_4);
+            let inner = arc(
+                0.66,
+                0.34,
+                0.29,
+                3.0 * FRAC_PI_4 + 1.358,
+                3.0 * FRAC_PI_4 - 1.358,
+            );
+            let points: Vec<(f32, f32)> = outer.chain(inner).collect();
+            c.line(&points, W);
+        }
+        Icon::Forward => c.line(&[(0.38, 0.2), (0.68, 0.5), (0.38, 0.8)], 0.1),
+        Icon::Check => c.line(&[(0.2, 0.52), (0.42, 0.74), (0.82, 0.28)], 0.12),
         // A list with a plus at its end.
         Icon::AddTo => {
             c.line(&[(0.1, 0.25), (0.82, 0.25)], W);

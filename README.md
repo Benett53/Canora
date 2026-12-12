@@ -2,10 +2,12 @@
 
 Music player for Linux. Plays local files and music from Navidrome and other Subsonic servers, and from Jellyfin.
 
-![Albums](docs/albums.png)
+![Home](docs/home.png)
 
-| Now playing | Album |
+| Albums | Automatic playlist |
 |---|---|
+| ![Albums](docs/albums.png) | ![Automatic playlist](docs/automatic-playlist.png) |
+| **Now playing** | **Album** |
 | ![Now playing](docs/now-playing.png) | ![Album](docs/album.png) |
 | **Lyrics** | **Equalizer** |
 | ![Lyrics](docs/lyrics.png) | ![Equalizer](docs/equalizer.png) |
@@ -18,10 +20,14 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 |---|---|
 | Sources | Local folders, Subsonic API (Navidrome, Gonic, Airsonic, Ampache, LMS), Jellyfin |
 | Formats | FLAC, MP3, AAC/M4A, ALAC, Ogg Vorbis, WAV, AIFF |
-| Playback | Gapless, queue saved between sessions, shuffle, repeat, server-side transcoding (MP3 320/160 kbit/s), unplayable tracks are skipped |
+| Home | Daily mixes, songs not heard yet, artists and albums to try, each with the reason it is suggested; recently played, on repeat, rediscover, recently added |
+| Favourites | Tracks and albums, synced with Subsonic and Jellyfin; artists locally |
+| Playback | Gapless or crossfade (2–12 s), equal loudness (ReplayGain, otherwise measured for local files), sleep timer, queue reordered by dragging and saved between sessions, shuffle, repeat, server-side transcoding (MP3 320/160 kbit/s), unplayable tracks are skipped |
 | Equalizer | 10 bands (31 Hz – 16 kHz), presets, soft clipping instead of distortion |
 | Lyrics | Synced and plain: `.lrc` files next to the music, lyrics tags, OpenSubsonic (Navidrome) and Jellyfin |
 | Playlists | Create, rename, reorder, delete; local playlists as `.m3u8`, server playlists on Subsonic and Jellyfin (10.9 or newer for editing) |
+| Automatic playlists | Filled by rules: genre, artist, years, date added, how often played, favourites |
+| Selection | Several tracks at once with Ctrl or Shift: play, queue, add to a playlist, favourite |
 | Songs | All tracks of a source, sorted by title, artist, album, year or date added, with a filter |
 | Auto DJ | Fills the queue from the whole library, a genre, a decade, an artist or a track; no repeats, artists spread out |
 | Search | Typo-tolerant, ignores accents; filter by genre and decade, browse by genre |
@@ -31,6 +37,17 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | Servers | Play counts / scrobbling, track search on the server |
 
 The window takes its background and accent colour from the cover of the playing track; a fixed accent colour can be chosen instead. Transitions are animated and can be reduced in the settings.
+
+## Suggestions
+
+Suggestions come only from the music in the library and are computed on the computer; no recommendation service is contacted. They are based on:
+
+- what was played and skipped, with recent listening counting more,
+- favourites, and artists picked on the Home page,
+- which artists work together, taken from "feat." and shared credits,
+- genres, and play counts kept by the server.
+
+The history is stored in `~/.local/state/canora/history.json`. It can be cleared or turned off in the settings.
 
 ## Install
 
@@ -58,7 +75,7 @@ Requires glibc 2.35 or newer, Vulkan or OpenGL, and PipeWire or PulseAudio (thro
 
 ## Keys
 
-Space play/pause · ← → seek 10 s · Ctrl+← → previous/next · Ctrl+F search · L lyrics · Alt+← back · Esc close
+Space play/pause · ← → seek 10 s · Ctrl+← → previous/next · Ctrl+F search · L lyrics · Ctrl/Shift+click select · Alt+← back · Esc close
 
 ## Build
 

@@ -46,6 +46,14 @@ pub struct Track {
     /// When the track joined the library, in seconds since 1970; `0` when unknown.
     #[serde(default, skip_serializing_if = "is_zero64")]
     pub added: u64,
+    /// Plays the server has counted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub plays: u32,
+    /// ReplayGain in dB and the highest sample, where the server knows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<f64>,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -94,6 +102,13 @@ pub fn parse_date(text: &str) -> u64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     (days * 86_400 + h * 3600 + min * 60 + s).max(0) as u64
+}
+
+/// What the user marked as a favourite in one source.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Liked {
+    pub tracks: Vec<Track>,
+    pub albums: Vec<Album>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

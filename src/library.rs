@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 use lofty::config::ParseOptions;
@@ -16,18 +16,20 @@ use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, StreamQuality, fnv};
+use crate::discover::Graph;
 use crate::m3u;
 use crate::mix::{self, Candidate, Rng, Seed};
-use crate::model::{Album, LOCAL_SOURCE, Lyrics, Matcher, Playlist, Track, sort_key};
-use crate::source::{Backend, MediaInput, Result};
+use crate::model::{Album, LOCAL_SOURCE, Liked, Lyrics, Matcher, Playlist, Track, sort_key};
+use crate::source::{Backend, Favourite, MediaInput, Result};
 
 /// Formats the decoder plays. Opus is missing from it, so it is not listed.
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "m4a", "m4b", "mp4", "aac", "wav", "aif", "aiff", "caf", "mka",
     "alac",
 ];
-/// Version 2 added genre, audio properties and MusicBrainz ids.
-const INDEX_VERSION: u32 = 2;
+/// Version 2 added genre, audio properties and MusicBrainz ids; version 3
+/// reads years and genre lists that version 2 missed.
+const INDEX_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
@@ -76,9 +78,29 @@ struct Contents {
     album_of: Vec<u32>,
     /// Folded search text of each entry.
     search: Vec<String>,
+    /// Who works with whom, made when the Auto DJ first asks.
+    graph: OnceLock<Graph>,
+}
+
+/// Favourites as stored: file paths and album ids, oldest first.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct LikedFile {
+    tracks: Vec<String>,
+    albums: Vec<String>,
 }
 
 impl Contents {
+    fn graph(&self) -> &Graph {
+        self.graph.get_or_init(|| {
+            Graph::new(
+                self.entries
+                    .iter()
+                    .map(|e| (e.artist.as_str(), e.title.as_str())),
+            )
+        })
+    }
+
     fn position(&self, path: &Path) -> Option<usize> {
         self.entries
             .binary_search_by(|e| e.path.as_path().cmp(path))
@@ -120,6 +142,7 @@ impl Contents {
             channels: e.channels,
             mbid: e.mbid.clone(),
             added: e.mtime,
+            ..Default::default()
         })
     }
 
@@ -158,7 +181,10 @@ impl Contents {
             .sum();
         let cover = items.iter().find_map(|item| {
             let i = self.position(&item.path)?;
-            self.albums.get(*self.album_of.get(i)? as usize)?.cover.clone()
+            self.albums
+                .get(*self.album_of.get(i)? as usize)?
+                .cover
+                .clone()
         });
         Playlist {
             id: id.to_string(),
@@ -190,6 +216,8 @@ pub struct LocalLibrary {
     contents: RwLock<Contents>,
     /// Where playlists live; empty means the usual folder (tests set it).
     playlist_dir: PathBuf,
+    /// Held while the favourites file changes.
+    liked: Mutex<()>,
 }
 
 fn index_path() -> PathBuf {
@@ -206,6 +234,20 @@ pub fn release_memory() {
 }
 
 impl LocalLibrary {
+    fn liked_path(&self) -> PathBuf {
+        self.playlist_dir()
+            .parent()
+            .map(|p| p.join("favourites.json"))
+            .unwrap_or_default()
+    }
+
+    fn read_liked(&self) -> LikedFile {
+        std::fs::read(self.liked_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
     fn playlist_dir(&self) -> PathBuf {
         if self.playlist_dir.as_os_str().is_empty() {
             m3u::dir()
@@ -443,7 +485,12 @@ fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
             .filter(|s| !s.is_empty());
         entry.track_no = tag.track().unwrap_or(0);
         entry.disc_no = tag.disk().unwrap_or(0);
-        entry.year = tag.date().map_or(0, |d| u32::from(d.year));
+        entry.year = file
+            .tags()
+            .iter()
+            .find_map(|t| t.date())
+            .map(|d| u32::from(d.year))
+            .unwrap_or_else(|| full_date_year(path));
         entry.genre = clean(tag.genre()).map(|g| tidy_genre(&g));
         entry.mbid = tag
             .get_string(ItemKey::MusicBrainzRecordingId)
@@ -453,12 +500,35 @@ fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
     entry
 }
 
-/// ID3v1 style genres arrive as "(17)Rock" or "Rock\0Pop"; keep the first name.
+/// The year of an ID3v2.3 tag that holds a full date. lofty drops those while
+/// converting the tag to version 2.4, so they are read without converting.
+fn full_date_year(path: &Path) -> u32 {
+    let mp3 = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+    if !mp3 {
+        return 0;
+    }
+    let options = ParseOptions::new()
+        .read_cover_art(false)
+        .read_properties(false)
+        .implicit_conversions(false);
+    Probe::open(path)
+        .map(|p| p.options(options))
+        .and_then(|p| p.guess_file_type().map_err(Into::into))
+        .and_then(|p| p.read())
+        .ok()
+        .and_then(|f| f.tags().iter().find_map(|t| t.date()))
+        .map_or(0, |d| u32::from(d.year))
+}
+
+/// Genres arrive as "(17)Rock", "Rock\0Pop" or "Rap, Music, Hip-Hop"; keep the
+/// first name that says something.
 fn tidy_genre(genre: &str) -> String {
     let first = genre
-        .split(['\0', ';', '/'])
+        .split(['\0', ';', '/', ','])
         .map(str::trim)
-        .find(|g| !g.is_empty())
+        .find(|g| !g.is_empty() && !g.eq_ignore_ascii_case("music"))
         .unwrap_or(genre.trim());
     let name = first
         .trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == ')')
@@ -584,6 +654,7 @@ fn build(mut entries: Vec<Entry>) -> Contents {
         members,
         album_of,
         search,
+        graph: OnceLock::new(),
     }
 }
 
@@ -763,15 +834,55 @@ impl Backend for LocalLibrary {
             .collect())
     }
 
+    fn related(&self, artist: &str) -> Vec<String> {
+        let Ok(contents) = self.contents.read() else {
+            return Vec::new();
+        };
+        let graph = contents.graph();
+        let names = graph.closest(artist, 60);
+        // Only those with albums of their own have a page to open.
+        let pages: HashMap<String, &str> = contents
+            .albums
+            .iter()
+            .map(|a| (a.artist.to_lowercase(), a.artist.as_str()))
+            .collect();
+        names
+            .iter()
+            .filter_map(|n| pages.get(&n.to_lowercase()).map(|a| a.to_string()))
+            .take(18)
+            .collect()
+    }
+
     fn mix(&self, seed: &Seed, count: usize, avoid: &HashSet<String>) -> Result<Vec<Track>> {
         let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        // Collaborators tell styles apart that share a genre.
+        let graph = matches!(seed, Seed::Artist(_) | Seed::Track(_)).then(|| contents.graph());
+        let near = graph.map(|g| {
+            g.nearness(&match seed {
+                Seed::Artist(name) => g.people(name, ""),
+                Seed::Track(t) => g.people(&t.artist, &t.title),
+                _ => Vec::new(),
+            })
+        });
+        let closeness = |i: usize| match (graph, &near) {
+            (Some(g), Some(near)) => g
+                .credits(i)
+                .iter()
+                .enumerate()
+                // A guest counts less than the one who leads the song.
+                .map(|(n, &p)| near[p as usize] * if n == 0 { 1.0 } else { 0.6 })
+                .fold(0.0f32, f32::max),
+            _ => 0.0,
+        };
         // For an artist mix: the genres the artist plays, by share.
         let mut artist_genres: HashMap<String, f64> = HashMap::new();
         if let Seed::Artist(name) = seed {
             let mut total: f64 = 0.0;
             for e in &contents.entries {
                 if e.artist.eq_ignore_ascii_case(name)
-                    || e.album_artist.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name))
+                    || e.album_artist
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(name))
                 {
                     if let Some(g) = &e.genre {
                         *artist_genres.entry(g.to_lowercase()).or_default() += 1.0;
@@ -785,6 +896,8 @@ impl Backend for LocalLibrary {
         }
         let mut candidates = Vec::new();
         let mut positions = Vec::new();
+        // Candidates that merely share a genre, with how much of it.
+        let mut loose: Vec<(usize, f64)> = Vec::new();
         for (i, e) in contents.entries.iter().enumerate() {
             let id = e.path.to_string_lossy();
             if avoid.contains(id.as_ref()) {
@@ -793,7 +906,10 @@ impl Backend for LocalLibrary {
             let weight = match seed {
                 Seed::Everything => 1.0,
                 Seed::Genre(g) => {
-                    if e.genre.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)) {
+                    if e.genre
+                        .as_deref()
+                        .is_some_and(|x| x.eq_ignore_ascii_case(g))
+                    {
                         1.0
                     } else {
                         0.0
@@ -808,26 +924,48 @@ impl Backend for LocalLibrary {
                 }
                 Seed::Artist(name) => {
                     let own = e.artist.eq_ignore_ascii_case(name)
-                        || e.album_artist.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name));
+                        || e.album_artist
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(name));
                     if own {
                         3.0
                     } else {
-                        e.genre
+                        let genre = e
+                            .genre
                             .as_ref()
                             .and_then(|g| artist_genres.get(&g.to_lowercase()))
                             .copied()
-                            .unwrap_or(0.0)
+                            .unwrap_or(0.0);
+                        loose.push((candidates.len(), genre));
+                        3.0 * f64::from(closeness(i))
                     }
                 }
-                Seed::Track(t) => mix::likeness(t, &id, &e.artist, e.genre.as_deref(), e.year),
+                Seed::Track(t) if t.id == id => 0.0,
+                Seed::Track(t) => {
+                    let like = mix::likeness(t, &id, &e.artist, e.genre.as_deref(), e.year);
+                    loose.push((candidates.len(), like));
+                    3.0 * f64::from(closeness(i))
+                }
             };
-            if weight > 0.0 {
+            if weight > 0.0 || loose.last().is_some_and(|l| l.0 == candidates.len()) {
                 candidates.push(Candidate {
                     weight,
                     artist: &e.artist,
                 });
                 positions.push(i);
             }
+        }
+        // Thousands of songs can share a genre. Together they get a small part
+        // of the mix when there is enough that is closer.
+        let close: f64 = candidates.iter().map(|c| c.weight).sum();
+        let sum: f64 = loose.iter().map(|l| l.1).sum();
+        let scale = if close > 60.0 {
+            (0.15 * close / sum.max(1e-9)).min(1.0)
+        } else {
+            1.0
+        };
+        for (k, w) in loose {
+            candidates[k].weight += w * scale;
         }
         let picked = mix::choose(&candidates, count, &mut Rng::new());
         Ok(picked
@@ -858,7 +996,10 @@ impl Backend for LocalLibrary {
     fn playlist_tracks(&self, id: &str) -> Result<Vec<Track>> {
         let items = read_playlist(&self.playlist_dir(), id)?;
         let contents = self.contents.read().map_err(|_| "library unavailable")?;
-        Ok(items.iter().map(|item| contents.track_or_item(item)).collect())
+        Ok(items
+            .iter()
+            .map(|item| contents.track_or_item(item))
+            .collect())
     }
 
     fn save_playlist(&self, id: Option<&str>, name: &str, tracks: &[Track]) -> Result<Playlist> {
@@ -899,6 +1040,43 @@ impl Backend for LocalLibrary {
         let items = read_playlist(&dir, &new_id)?;
         let contents = self.contents.read().map_err(|_| "library unavailable")?;
         Ok(contents.summary(&new_id, &items))
+    }
+
+    fn liked(&self) -> Result<Liked> {
+        let file = self.read_liked();
+        let contents = self.contents.read().map_err(|_| "library unavailable")?;
+        let albums: HashMap<&str, &Album> =
+            contents.albums.iter().map(|a| (a.id.as_str(), a)).collect();
+        Ok(Liked {
+            tracks: file
+                .tracks
+                .iter()
+                .rev()
+                .filter_map(|p| contents.track(contents.position(Path::new(p))?))
+                .collect(),
+            albums: file
+                .albums
+                .iter()
+                .rev()
+                .filter_map(|id| albums.get(id.as_str()).map(|a| (*a).clone()))
+                .collect(),
+        })
+    }
+
+    fn set_liked(&self, what: &Favourite, on: bool) -> Result<()> {
+        let _guard = self.liked.lock().map_err(|_| "favourites unavailable")?;
+        let mut file = self.read_liked();
+        let (list, id) = match what {
+            Favourite::Track(t) => (&mut file.tracks, &t.id),
+            Favourite::Album(a) => (&mut file.albums, &a.id),
+        };
+        list.retain(|x| x != id);
+        if on {
+            list.push(id.clone());
+        }
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+        config::write_private(&self.liked_path(), &bytes)
+            .map_err(|e| format!("the favourites could not be saved: {e}"))
     }
 
     fn delete_playlist(&self, id: &str) -> Result<()> {
@@ -971,6 +1149,8 @@ mod tests {
         assert_eq!(tidy_genre("Rock\0Pop"), "Rock");
         assert_eq!(tidy_genre("Hip-Hop; Rap"), "Hip-Hop");
         assert_eq!(tidy_genre("(17)"), "(17)");
+        assert_eq!(tidy_genre("Music, Hip-Hop, Rap"), "Hip-Hop");
+        assert_eq!(tidy_genre("Music"), "Music");
     }
 
     #[test]
@@ -1021,7 +1201,9 @@ mod tests {
         assert_eq!(created.track_count, 2);
         assert_eq!(created.duration, 200.0);
         // The same name again gets its own file.
-        let second = library.save_playlist(None, "Road trip", &tracks[..1]).unwrap();
+        let second = library
+            .save_playlist(None, "Road trip", &tracks[..1])
+            .unwrap();
         assert_eq!(second.id, "Road trip (2).m3u8");
 
         let renamed = library
@@ -1039,7 +1221,12 @@ mod tests {
         assert_eq!(gone[0].title, "Lost");
         assert_eq!(gone[0].artist, "Y");
 
-        let names: Vec<String> = library.playlists().unwrap().into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = library
+            .playlists()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
         assert_eq!(names, ["Gone", "Night", "Road trip (2)"]);
         library.delete_playlist("Night.m3u8").unwrap();
         assert!(library.delete_playlist("../escape.m3u8").is_err());

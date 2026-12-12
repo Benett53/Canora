@@ -22,6 +22,9 @@ use souvlaki::{
 use crate::config::{self, Repeat, StreamQuality};
 use crate::covers;
 use crate::eq::{EqShared, Equalizer};
+use crate::fade::{FadeOut, Faded};
+use crate::history::History;
+use crate::loudness::{self, Level};
 use crate::model::{Track, audio_line};
 use crate::source::{ReadSeek, Registry};
 
@@ -32,6 +35,14 @@ pub enum PlayState {
     Loading,
     Playing,
     Paused,
+}
+
+/// When playback should stop on its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sleep {
+    /// In this many seconds.
+    In(f64),
+    EndOfTrack,
 }
 
 /// What the output is actually playing.
@@ -86,6 +97,7 @@ pub struct Snapshot {
     /// The player thread saved the queue and stopped.
     pub stopped: bool,
     pub stream: Option<StreamInfo>,
+    pub sleep: Option<Sleep>,
 }
 
 impl Snapshot {
@@ -104,6 +116,11 @@ pub enum Command {
     PlayNext(Vec<Track>),
     Jump(usize),
     Remove(usize),
+    /// Take the track at `from` and put it before the one at `to`.
+    Move {
+        from: usize,
+        to: usize,
+    },
     Clear,
     Toggle,
     Next,
@@ -114,9 +131,15 @@ pub enum Command {
     Repeat(Repeat),
     Quality(StreamQuality),
     Scrobble(bool),
+    /// Play everything equally loud.
+    EvenVolume(bool),
+    /// Seconds tracks overlap; `0` plays them one after the other.
+    Crossfade(u32),
+    Sleep(Option<Sleep>),
     Shutdown,
     // Internal.
     Loaded {
+        /// For a preload its serial.
         generation: u64,
         preload: bool,
         result: Result<Loaded, String>,
@@ -132,6 +155,7 @@ pub struct Loaded {
     decoder: Decoder<Box<dyn ReadSeek>>,
     duration: f64,
     info: StreamInfo,
+    level: Option<Level>,
 }
 
 #[cfg(test)]
@@ -176,6 +200,9 @@ pub struct Options {
     pub quality: StreamQuality,
     pub scrobble: bool,
     pub eq: Arc<EqShared>,
+    pub even_volume: bool,
+    pub crossfade: u32,
+    pub history: Arc<History>,
 }
 
 /// Start the playback thread. `wake` asks the UI for a new frame.
@@ -225,21 +252,36 @@ pub fn spawn(
 }
 
 struct Preload {
-    generation: u64,
+    /// Tells the answer for this one from that for an abandoned one.
+    serial: u64,
     index: usize,
     track_id: String,
     ready: bool,
     stale: bool,
     duration: f64,
     info: Option<StreamInfo>,
+    fade: FadeOut,
+    factor: f32,
+    /// Waits here for the crossfade instead of behind the current track.
+    held: Option<Decoder<Box<dyn ReadSeek>>>,
+    crossing: bool,
 }
 
 /// Unplayable tracks in a row that are skipped before playback stops.
 const MAX_SKIPS: u32 = 5;
 
+/// How long before the sleep timer ends the music starts to fade.
+const SLEEP_FADE: f64 = 12.0;
+
 struct Controller {
-    _sink: rodio::MixerDeviceSink,
+    sink: rodio::MixerDeviceSink,
     player: Player,
+    /// The track before, while it fades out under the current one.
+    leaving: Option<Player>,
+    /// Ends the current track softly.
+    fade: FadeOut,
+    /// The gain the current track plays with.
+    factor: f32,
     registry: Registry,
     tx: Sender<Command>,
     shared: Arc<Mutex<Snapshot>>,
@@ -253,6 +295,7 @@ struct Controller {
     generation: u64,
     duration: f64,
     preload: Option<Preload>,
+    preloads: u64,
     /// A preload for this index failed; do not try again.
     preload_failed: Option<usize>,
     /// Position to seek to once the track is loaded (restored session).
@@ -260,12 +303,19 @@ struct Controller {
     /// Start playing as soon as the loading track is ready.
     autoplay: bool,
     scrobbled: bool,
+    /// The current track is in the history already.
+    noted: bool,
 
     volume: f32,
     shuffle: bool,
     repeat: Repeat,
     quality: StreamQuality,
     scrobble: bool,
+    even_volume: bool,
+    crossfade: u32,
+    history: Arc<History>,
+    sleep_at: Option<std::time::Instant>,
+    sleep_after_track: bool,
     eq: Arc<EqShared>,
     stream: Option<StreamInfo>,
     /// Tracks that failed to open since the last one that played.
@@ -304,8 +354,11 @@ impl Controller {
         let seed = u64::from_le_bytes(config::random_bytes());
 
         let mut controller = Self {
-            _sink: sink,
+            sink,
             player,
+            leaving: None,
+            fade: FadeOut::default(),
+            factor: 1.0,
             registry,
             tx,
             shared,
@@ -318,15 +371,22 @@ impl Controller {
             generation: 0,
             duration: 0.0,
             preload: None,
+            preloads: 0,
             preload_failed: None,
             resume_at: None,
             autoplay: false,
             scrobbled: false,
+            noted: false,
             volume: options.volume,
             shuffle: options.shuffle,
             repeat: options.repeat,
             quality: options.quality,
             scrobble: options.scrobble,
+            even_volume: options.even_volume,
+            crossfade: options.crossfade,
+            history: options.history,
+            sleep_at: None,
+            sleep_after_track: false,
             eq: options.eq,
             stream: None,
             failures: 0,
@@ -397,12 +457,20 @@ impl Controller {
 
     fn finish(&mut self) {
         self.save();
+        self.silence();
         self.player.pause();
-        self.player.clear();
+        self.history.save();
         self.mpris = None;
         if let Ok(mut s) = self.shared.lock() {
             s.stopped = true;
         }
+    }
+
+    /// Drop everything that plays or waits in the output.
+    fn silence(&mut self) {
+        self.player.clear();
+        self.leaving = None;
+        self.preload = None;
     }
 
     fn current(&self) -> Option<&Track> {
@@ -480,6 +548,15 @@ impl Controller {
                 }
                 self.changed_queue();
             }
+            Command::Move { from, to } => {
+                if from >= self.queue.len() || to > self.queue.len() {
+                    return;
+                }
+                let track = self.queue.remove(from);
+                self.queue.insert(target(from, to), track);
+                self.index = self.index.map(|i| follow(i, from, to));
+                self.changed_queue();
+            }
             Command::Clear => {
                 self.queue.clear();
                 self.stop_all();
@@ -489,12 +566,12 @@ impl Controller {
                 PlayState::Playing => self.pause(),
                 _ => self.play(),
             },
-            Command::Next => self.advance(false),
+            Command::Next => self.next(),
             Command::Previous => self.previous(),
             Command::Seek(seconds) => self.seek(seconds),
             Command::Volume(volume) => {
                 self.volume = volume.clamp(0.0, 1.0);
-                self.player.set_volume(curve(self.volume));
+                self.apply_volume();
                 if let Some(m) = &mut self.mpris {
                     let _ = m.set_volume(f64::from(self.volume));
                 }
@@ -520,6 +597,24 @@ impl Controller {
             }
             Command::Quality(quality) => self.quality = quality,
             Command::Scrobble(on) => self.scrobble = on,
+            // Heard from the next track on.
+            Command::EvenVolume(on) => self.even_volume = on,
+            Command::Crossfade(seconds) => self.crossfade = seconds,
+            Command::Sleep(sleep) => {
+                self.sleep_at = None;
+                self.sleep_after_track = false;
+                match sleep {
+                    Some(Sleep::In(seconds)) => {
+                        let after = Duration::from_secs_f64(seconds.clamp(0.0, 86_400.0));
+                        self.sleep_at = Some(std::time::Instant::now() + after);
+                    }
+                    Some(Sleep::EndOfTrack) => self.sleep_after_track = true,
+                    None => {}
+                }
+                self.check_preload();
+                self.apply_volume();
+                self.publish(true);
+            }
             Command::Loaded {
                 generation,
                 preload,
@@ -540,7 +635,7 @@ impl Controller {
             MediaControlEvent::Play => self.play(),
             MediaControlEvent::Pause => self.pause(),
             MediaControlEvent::Toggle => self.handle(Command::Toggle),
-            MediaControlEvent::Next => self.advance(false),
+            MediaControlEvent::Next => self.next(),
             MediaControlEvent::Previous => self.previous(),
             MediaControlEvent::Stop => {
                 self.pause();
@@ -590,12 +685,55 @@ impl Controller {
     /// After the queue or repeat mode changed: is the queued-up track still
     /// the one that comes next?
     fn check_preload(&mut self) {
-        let expected = self.next_index();
-        if let Some(preload) = &mut self.preload {
-            match expected.and_then(|i| self.queue.get(i).map(|t| (i, t))) {
-                Some((i, track)) if track.id == preload.track_id => preload.index = i,
-                _ => preload.stale = true,
+        let expected = if self.sleep_after_track {
+            None
+        } else {
+            self.next_index()
+        };
+        let Some(preload) = &mut self.preload else {
+            return;
+        };
+        match expected.and_then(|i| self.queue.get(i).map(|t| (i, t))) {
+            Some((i, track)) if track.id == preload.track_id => preload.index = i,
+            // Not in the output yet: simply open the right one.
+            _ if preload.crossing || !preload.ready => self.preload = None,
+            _ => {
+                // Already queued behind the current track: end it unheard.
+                preload.fade.start(Duration::ZERO);
+                preload.stale = true;
             }
+        }
+    }
+
+    fn apply_volume(&mut self) {
+        let mut volume = curve(self.volume);
+        if let Some(at) = self.sleep_at {
+            let left = at
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64();
+            volume *= (left / SLEEP_FADE).min(1.0) as f32;
+        }
+        self.player.set_volume(volume);
+        if let Some(p) = &self.leaving {
+            p.set_volume(volume);
+        }
+    }
+
+    /// The gain for a track that follows `after` in the queue, or starts anew.
+    fn factor_for(&self, loaded: &Loaded, track: &Track, after: Option<&Track>) -> f32 {
+        if !self.even_volume {
+            return 1.0;
+        }
+        let own = match &loaded.level {
+            Some(level) => level.factor(),
+            None => loudness::UNKNOWN.factor(),
+        };
+        // Neighbours on an album keep the balance they were made with.
+        let close = (20.0 * (own / self.factor).log10()).abs() < 3.0;
+        if after.is_some_and(|a| same_album(a, track)) && close {
+            self.factor
+        } else {
+            own
         }
     }
 
@@ -627,8 +765,7 @@ impl Controller {
 
     fn stop_all(&mut self) {
         self.generation += 1;
-        self.player.clear();
-        self.preload = None;
+        self.silence();
         self.stream = None;
         self.state = PlayState::Stopped;
         self.index = None;
@@ -642,6 +779,9 @@ impl Controller {
         match self.state {
             PlayState::Paused => {
                 self.player.play();
+                if let Some(p) = &self.leaving {
+                    p.play();
+                }
                 self.state = PlayState::Playing;
                 self.publish(true);
                 self.update_playback();
@@ -669,6 +809,9 @@ impl Controller {
         }
         if self.state == PlayState::Playing {
             self.player.pause();
+            if let Some(p) = &self.leaving {
+                p.pause();
+            }
             self.state = PlayState::Paused;
             self.publish(true);
             self.update_playback();
@@ -696,6 +839,20 @@ impl Controller {
             }
             _ => {}
         }
+    }
+
+    /// The user wants to hear something else.
+    fn next(&mut self) {
+        let position = self.position();
+        let heard = matches!(self.state, PlayState::Playing | PlayState::Paused);
+        if heard
+            && !self.noted
+            && (2.0..60.0).contains(&position)
+            && let Some(track) = self.current()
+        {
+            self.history.skipped(track);
+        }
+        self.advance(false);
     }
 
     fn previous(&mut self) {
@@ -733,8 +890,7 @@ impl Controller {
             None => {
                 // End of the queue: rewind to the start, stopped.
                 self.generation += 1;
-                self.player.clear();
-                self.preload = None;
+                self.silence();
                 self.stream = None;
                 self.state = PlayState::Stopped;
                 self.resume_at = None;
@@ -753,8 +909,7 @@ impl Controller {
             return;
         };
         self.generation += 1;
-        self.player.clear();
-        self.preload = None;
+        self.silence();
         self.preload_failed = None;
         self.index = Some(index);
         self.state = PlayState::Loading;
@@ -762,6 +917,7 @@ impl Controller {
         self.resume_at = None;
         self.duration = track.duration;
         self.scrobbled = false;
+        self.noted = false;
         self.stream = None;
         self.publish(true);
         self.update_metadata();
@@ -772,10 +928,16 @@ impl Controller {
         let registry = self.registry.clone();
         let tx = self.tx.clone();
         let quality = self.quality;
+        let even = self.even_volume;
         let _ = std::thread::Builder::new()
             .name("canora-open".into())
             .spawn(move || {
-                let result = open_track(&registry, &track, quality);
+                let result = open_track(&registry, &track, quality).map(|mut loaded| {
+                    if even {
+                        loaded.level = level_of(&registry, &track, loaded.duration);
+                    }
+                    loaded
+                });
                 let _ = tx.send(Command::Loaded {
                     generation,
                     preload,
@@ -786,23 +948,36 @@ impl Controller {
 
     fn loaded(&mut self, generation: u64, preload: bool, result: Result<Loaded, String>) {
         if preload {
-            let Some(p) = &mut self.preload else { return };
-            if p.generation != generation {
+            let Some(mut p) = self.preload.take() else {
+                return;
+            };
+            if p.serial != generation {
+                self.preload = Some(p);
                 return;
             }
             match result {
                 Ok(loaded) => {
+                    let Some(track) = self.queue.get(p.index) else {
+                        return;
+                    };
+                    p.factor = self.factor_for(&loaded, track, self.current());
                     p.ready = true;
                     p.duration = loaded.duration;
                     p.info = Some(loaded.info);
-                    self.player
-                        .append(Equalizer::new(loaded.decoder, self.eq.clone()));
+                    if p.crossing {
+                        p.held = Some(loaded.decoder);
+                    } else {
+                        self.player.append(Faded::new(
+                            Equalizer::new(loaded.decoder, self.eq.clone()),
+                            p.factor,
+                            Duration::ZERO,
+                            p.fade.clone(),
+                        ));
+                    }
+                    self.preload = Some(p);
                 }
-                Err(_) => {
-                    // Tried again the normal way when the track comes up.
-                    self.preload_failed = Some(p.index);
-                    self.preload = None;
-                }
+                // Tried again the normal way when the track comes up.
+                Err(_) => self.preload_failed = Some(p.index),
             }
             return;
         }
@@ -815,9 +990,17 @@ impl Controller {
                     self.duration = loaded.duration;
                 }
                 let autoplay = self.autoplay;
+                if let Some(track) = self.current() {
+                    self.factor = self.factor_for(&loaded, track, None);
+                }
+                self.fade = FadeOut::default();
                 self.stream = Some(loaded.info);
-                self.player
-                    .append(Equalizer::new(loaded.decoder, self.eq.clone()));
+                self.player.append(Faded::new(
+                    Equalizer::new(loaded.decoder, self.eq.clone()),
+                    self.factor,
+                    Duration::ZERO,
+                    self.fade.clone(),
+                ));
                 if let Some(at) = self.resume_at.take() {
                     let _ = self.player.try_seek(Duration::from_secs_f64(at));
                 }
@@ -855,6 +1038,7 @@ impl Controller {
     /// A track became the current one in the output.
     fn started(&mut self) {
         self.scrobbled = false;
+        self.noted = false;
         self.failures = 0;
         self.update_metadata();
         if let Some(track) = self.current().cloned() {
@@ -882,17 +1066,76 @@ impl Controller {
         });
     }
 
+    /// Stop for the sleep timer; "play" continues from here.
+    fn fall_asleep(&mut self) {
+        self.sleep_at = None;
+        self.sleep_after_track = false;
+        self.pause();
+        self.apply_volume();
+        self.publish(true);
+    }
+
+    /// Start the waiting track on top of the end of the current one.
+    fn cross(&mut self, mut p: Preload, length: f64) {
+        let Some(decoder) = p.held.take() else { return };
+        let length = Duration::from_secs_f64(length.max(0.1));
+        let next = Player::connect_new(self.sink.mixer());
+        next.append(Faded::new(
+            Equalizer::new(decoder, self.eq.clone()),
+            p.factor,
+            length,
+            p.fade.clone(),
+        ));
+        self.fade.start(length);
+        self.leaving = Some(std::mem::replace(&mut self.player, next));
+        self.apply_volume();
+        self.take_over(p);
+    }
+
+    /// A preloaded track is the current one from now on.
+    fn take_over(&mut self, p: Preload) {
+        self.index = Some(p.index);
+        self.stream = p.info;
+        self.fade = p.fade;
+        self.factor = p.factor;
+        if p.duration > 0.0 {
+            self.duration = p.duration;
+        } else if let Some(t) = self.current() {
+            self.duration = t.duration;
+        }
+        self.generation += 1;
+        self.started();
+        self.publish(true);
+        self.update_playback();
+    }
+
     fn tick(&mut self) {
+        if let Some(at) = self.sleep_at {
+            let left = at.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                self.fall_asleep();
+            } else if left.as_secs_f64() < SLEEP_FADE {
+                self.apply_volume();
+            }
+        }
         if self.state != PlayState::Playing {
             return;
+        }
+        if self.leaving.as_ref().is_some_and(|p| p.empty()) {
+            self.leaving = None;
         }
 
         // The queued-up next track took over.
         if let Some(p) = &self.preload
             && p.ready
+            && !p.crossing
             && self.player.len() <= 1
         {
             let p = self.preload.take().expect("checked");
+            if p.stale && self.sleep_after_track {
+                self.sleep_at_end();
+                return;
+            }
             if p.stale {
                 match self.next_index_after_stale() {
                     Some(i) => self.load(i, true),
@@ -900,26 +1143,30 @@ impl Controller {
                 }
                 return;
             }
-            self.index = Some(p.index);
-            self.stream = p.info;
-            if p.duration > 0.0 {
-                self.duration = p.duration;
-            } else if let Some(t) = self.current() {
-                self.duration = t.duration;
-            }
-            self.generation += 1;
-            self.started();
-            self.publish(true);
-            self.update_playback();
+            self.take_over(p);
             return;
         }
 
         if self.player.empty() {
-            self.advance(true);
+            if self.sleep_after_track {
+                self.sleep_at_end();
+            } else {
+                self.advance(true);
+            }
             return;
         }
 
         let position = self.position();
+
+        if !self.noted
+            && self.duration > 10.0
+            && (position > self.duration / 2.0 || position > 240.0)
+        {
+            self.noted = true;
+            if let Some(track) = self.current() {
+                self.history.played(track);
+            }
+        }
 
         if self.scrobble
             && !self.scrobbled
@@ -934,26 +1181,65 @@ impl Controller {
             }
         }
 
+        let left = self.duration - position;
+        if let Some(p) = &self.preload
+            && p.crossing
+            && p.held.is_some()
+            && left <= f64::from(self.crossfade.max(1))
+        {
+            let p = self.preload.take().expect("checked");
+            self.cross(p, left);
+            return;
+        }
+
         if self.preload.is_none()
             && self.duration > 0.0
-            && self.duration - position < 15.0
+            && left < 15.0 + f64::from(self.crossfade)
+            && !self.sleep_after_track
             && let Some(next) = self.next_index()
             && self.preload_failed != Some(next)
             && let Some(track) = self.queue.get(next).cloned()
         {
+            // Albums run through as they were made.
+            let crossing = self.crossfade > 0
+                && self.duration > 3.0 * f64::from(self.crossfade)
+                && !self.current().is_some_and(|c| same_album(c, &track));
+            self.preloads += 1;
             self.preload = Some(Preload {
-                generation: self.generation,
+                serial: self.preloads,
                 index: next,
                 track_id: track.id.clone(),
                 ready: false,
                 stale: false,
                 duration: 0.0,
                 info: None,
+                fade: FadeOut::default(),
+                factor: 1.0,
+                held: None,
+                crossing,
             });
-            self.open(track, self.generation, true);
+            self.open(track, self.preloads, true);
         }
 
         self.publish(false);
+    }
+
+    /// The track the sleep timer waited for is over; the next one is ready
+    /// for another day.
+    fn sleep_at_end(&mut self) {
+        self.sleep_after_track = false;
+        let next = self.next_index();
+        self.generation += 1;
+        self.silence();
+        self.stream = None;
+        self.state = PlayState::Stopped;
+        self.resume_at = None;
+        if let Some(i) = next.or((!self.queue.is_empty()).then_some(0)) {
+            self.index = Some(i);
+            self.duration = self.queue[i].duration;
+        }
+        self.publish(true);
+        self.update_metadata();
     }
 
     /// When the queued-up track no longer matches, the current index still
@@ -985,6 +1271,13 @@ impl Controller {
             s.shuffle = self.shuffle;
             s.repeat = self.repeat;
             s.raise = self.raise;
+            s.sleep = match self.sleep_at {
+                Some(at) => Some(Sleep::In(
+                    at.saturating_duration_since(std::time::Instant::now())
+                        .as_secs_f64(),
+                )),
+                None => self.sleep_after_track.then_some(Sleep::EndOfTrack),
+            };
             if s.stream != self.stream {
                 s.stream = self.stream.clone();
             }
@@ -1033,6 +1326,46 @@ impl Controller {
         };
         let _ = mpris.set_playback(playback);
     }
+}
+
+/// Where a track taken out at `from` goes in again to stand before `to`.
+fn target(from: usize, to: usize) -> usize {
+    if to > from { to - 1 } else { to }
+}
+
+/// The position of track `i` after the move.
+fn follow(i: usize, from: usize, to: usize) -> usize {
+    let to = target(from, to);
+    if i == from {
+        to
+    } else {
+        let without = if i > from { i - 1 } else { i };
+        if without >= to { without + 1 } else { without }
+    }
+}
+
+/// `b` comes right after `a` on the same album.
+fn same_album(a: &Track, b: &Track) -> bool {
+    a.source == b.source
+        && !a.album_id.is_empty()
+        && a.album_id == b.album_id
+        && (a.disc_no, a.track_no + 1) == (b.disc_no, b.track_no)
+}
+
+/// Loudness of a track: what the source knows, the tags, else a measurement.
+fn level_of(registry: &Registry, track: &Track, duration: f64) -> Option<Level> {
+    if let Some(gain) = track.gain {
+        return Level::from_replaygain(gain, track.peak);
+    }
+    // Measuring a stream would mean to wait for all of it.
+    if track.source != crate::model::LOCAL_SOURCE {
+        return None;
+    }
+    let path = std::path::Path::new(&track.id);
+    loudness::from_tags(path).or_else(|| {
+        let again = open_track(registry, track, StreamQuality::Original).ok()?;
+        loudness::measure(again.decoder, duration)
+    })
 }
 
 /// Loudness feels linear with a squared amplitude.
@@ -1099,6 +1432,7 @@ pub(crate) fn open_track(
         decoder,
         duration,
         info,
+        level: None,
     })
 }
 
@@ -1132,6 +1466,39 @@ mod tests {
             transcoded: true,
         };
         assert_eq!(info.line(), "MP3 · 44.1 kHz · 320 kbps · mono · converted");
+    }
+
+    #[test]
+    fn moving_keeps_the_current_track() {
+        for (from, to) in [
+            (0, 3),
+            (3, 0),
+            (1, 2),
+            (2, 1),
+            (4, 5),
+            (0, 5),
+            (2, 2),
+            (2, 3),
+        ] {
+            let mut list = vec![0, 1, 2, 3, 4];
+            let moved = list.remove(from);
+            list.insert(target(from, to), moved);
+            for i in 0..5 {
+                assert_eq!(list[follow(i, from, to)], i, "{from} to {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_neighbours_on_an_album_run_through() {
+        let t = |n| Track {
+            album_id: "x".into(),
+            track_no: n,
+            ..Default::default()
+        };
+        assert!(same_album(&t(1), &t(2)));
+        assert!(!same_album(&t(2), &t(1)));
+        assert!(!same_album(&t(1), &t(3)));
     }
 
     #[test]

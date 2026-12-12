@@ -8,6 +8,7 @@ use egui::{
 };
 
 use super::icons::{self, Icon};
+use super::picks::{LikedMap, album_liked};
 use super::theme::{self, DIM, FAINT, TEXT};
 use super::widgets::{self, PillStyle};
 use super::{Action, App, Intent, Load, Pick, Sort, SourceKind, View, plural};
@@ -15,7 +16,8 @@ use crate::config::Repeat;
 use crate::covers::Covers;
 use crate::mix::Seed;
 use crate::model::{Album, Artist, Playlist, Track, format_length, format_time};
-use crate::player::{Command, PlayState};
+use crate::player::{Command, PlayState, Sleep};
+use crate::source::Favourite;
 
 const SIDEBAR: f32 = 238.0;
 const BAR: f32 = 94.0;
@@ -80,6 +82,10 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 ui.add_space(12.0 * (1.0 - t));
             }
             match app.view.clone() {
+                View::Home => super::home::page(app, ui, actions),
+                View::Favourites => super::home::favourites_page(app, ui, actions),
+                View::Mix(mix) => super::home::mix_page(app, ui, &mix, actions),
+                View::Smart(id) => super::home::smart_page(app, ui, &id, actions),
                 View::Albums => albums_page(app, ui, actions),
                 View::Artists => artists_page(app, ui, actions),
                 View::Artist(name) => artist_page(app, ui, &name, actions),
@@ -94,6 +100,124 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 View::Settings => super::settings::page(app, ui, actions),
             }
         });
+    selection_bar(app, ui.ctx(), actions);
+}
+
+/// What can be done with the selected rows, floating above the player.
+fn selection_bar(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let count = app.selection.rows.len();
+    let shown = widgets::anim(ctx, egui::Id::new("selection-bar"), count > 0, 0.18);
+    if count == 0 {
+        return;
+    }
+    let accent = app.accent;
+    let in_playlist = matches!(&app.view, View::Playlist(p) if p.editable);
+    let centre = if app.queue_open {
+        (SIDEBAR - QUEUE) / 2.0
+    } else {
+        SIDEBAR / 2.0
+    };
+    egui::Area::new(egui::Id::new("selection"))
+        .anchor(
+            Align2::CENTER_BOTTOM,
+            vec2(centre, -BAR - 16.0 + 14.0 * (1.0 - shown)),
+        )
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(shown);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(0x26, 0x23, 0x20))
+                .stroke(egui::Stroke::new(1.0, theme::line()))
+                .corner_radius(22)
+                .inner_margin(egui::Margin::symmetric(16, 8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 28,
+                    spread: 0,
+                    color: theme::black(140),
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new(format!("{count} selected"))
+                                .font(theme::medium(13.5))
+                                .color(TEXT),
+                        );
+                        ui.add_space(6.0);
+                        for (label, intent) in [
+                            ("Play", Intent::Play),
+                            ("Play next", Intent::Next),
+                            ("Add to queue", Intent::Append),
+                        ] {
+                            if widgets::chip(ui, label, false, accent).clicked() {
+                                actions.push(Action::Queue(app.selection.tracks(), intent));
+                                actions.push(Action::ClearSelection);
+                            }
+                        }
+                        let source = app
+                            .selection
+                            .rows
+                            .values()
+                            .next()
+                            .map(|t| t.source.clone())
+                            .unwrap_or_default();
+                        let playlists = app.editable_playlists(&source);
+                        if let Some(a) =
+                            playlist_button(ui, 30.0, &playlists, &|| app.selection_pick())
+                        {
+                            actions.push(a);
+                            actions.push(Action::ClearSelection);
+                        }
+                        let all = app.selection.rows.values().all(|t| app.likes_track(t));
+                        if heart_button(ui, 30.0, all, accent).clicked() {
+                            actions.push(Action::LikeSelected);
+                        }
+                        if in_playlist
+                            && widgets::icon_button(
+                                ui,
+                                Icon::Trash,
+                                30.0,
+                                DIM,
+                                "Remove from playlist",
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::RemoveSelected);
+                        }
+                        if widgets::icon_button(ui, Icon::Close, 30.0, DIM, "Clear (Esc)").clicked()
+                        {
+                            actions.push(Action::ClearSelection);
+                        }
+                    });
+                });
+        });
+}
+
+/// A heart that is full when `on`.
+pub(super) fn heart_button(ui: &mut Ui, size: f32, on: bool, accent: Color32) -> egui::Response {
+    let (icon, color, tip) = if on {
+        (Icon::Heart, accent, "Remove from favourites")
+    } else {
+        (Icon::HeartLine, DIM, "Add to favourites")
+    };
+    widgets::icon_button(ui, icon, size, color, tip)
+}
+
+pub(super) fn heart_label(on: bool) -> &'static str {
+    if on {
+        "Remove from favourites"
+    } else {
+        "Add to favourites"
+    }
+}
+
+/// Adds the heart of `track` to the row of buttons.
+fn track_heart(ui: &mut Ui, app: &App, track: &Track, size: f32, actions: &mut Vec<Action>) {
+    let on = app.likes_track(track);
+    if heart_button(ui, size, on, app.accent).clicked() {
+        actions.push(Action::Like(Favourite::Track(Box::new(track.clone())), !on));
+    }
 }
 
 /// The record's colours fill the room: a blurred cover behind everything,
@@ -161,6 +285,7 @@ fn backdrop(app: &mut App, ui: &Ui) {
 
 fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let accent = app.accent;
+    ui.spacing_mut().item_spacing.y = 4.0;
     // Wordmark.
     ui.horizontal(|ui| {
         ui.add_space(6.0);
@@ -203,6 +328,48 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         });
     });
     ui.add_space(20.0);
+
+    let bottom_reserve = 46.0;
+    egui::ScrollArea::vertical()
+        .id_salt("sources")
+        .max_height((ui.available_height() - bottom_reserve).max(40.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| navigation(app, ui, actions));
+
+    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        let update = app.updater.available().is_some();
+        let dot = update.then_some(accent);
+        if widgets::nav_item(
+            ui,
+            "pages",
+            Icon::Settings,
+            "Settings",
+            None,
+            app.view == View::Settings,
+            accent,
+            dot,
+        )
+        .clicked()
+        {
+            actions.push(Action::Navigate(View::Settings));
+        }
+    });
+}
+
+/// Pages, playlists and sources; scrolls when the window is low.
+fn navigation(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let accent = app.accent;
+    for (icon, label, view) in [
+        (Icon::Home, "Home", View::Home),
+        (Icon::HeartLine, "Favourites", View::Favourites),
+    ] {
+        // An opened mix still belongs to Home.
+        let on = app.view == view || (view == View::Home && matches!(app.view, View::Mix(_)));
+        if widgets::nav_item(ui, "pages", icon, label, None, on, accent, None).clicked() {
+            actions.push(Action::Navigate(view));
+        }
+    }
+    ui.add_space(14.0);
 
     widgets::caps(ui, "Library", FAINT);
     ui.add_space(4.0);
@@ -287,148 +454,159 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     ui.add_space(18.0);
 
-    let bottom_reserve = 46.0;
-    let height = (ui.available_height() - bottom_reserve).max(40.0);
     let source_id = app.current_source().id.clone();
     let playlists = match app.playlists.get(&source_id) {
         Some(Load::Ready(list)) => Some(list.clone()),
         _ => None,
     };
-    egui::ScrollArea::vertical()
-        .id_salt("sources")
-        .max_height(height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                widgets::caps(ui, "Playlists", FAINT);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(4.0);
-                    if widgets::icon_button(ui, Icon::Plus, 22.0, DIM, "New playlist").clicked() {
-                        actions.push(Action::AddToPlaylist(None, Pick::Tracks(Vec::new())));
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            match &playlists {
-                Some(list) if list.is_empty() => {
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new("None yet")
-                            .font(theme::sans(12.5))
-                            .color(FAINT),
-                    );
-                    ui.add_space(4.0);
-                }
-                Some(list) => {
-                    for playlist in list.iter() {
-                        let on = matches!(&app.view, View::Playlist(p) if p.id == playlist.id && p.source == playlist.source);
-                        let count = playlist.track_count.to_string();
-                        let response = widgets::nav_item(
-                            ui,
-                            "pages",
-                            Icon::Playlist,
-                            &playlist.name,
-                            Some(&count),
-                            on,
-                            accent,
-                            None,
-                        );
-                        if response.clicked() {
-                            actions.push(Action::Navigate(View::Playlist(playlist.clone())));
-                        }
-                        response.context_menu(|ui| {
-                            ui.set_min_width(170.0);
-                            if ui.button("Play").clicked() {
-                                actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Play));
-                                ui.close();
-                            }
-                            if ui.button("Shuffle").clicked() {
-                                actions
-                                    .push(Action::PlayPlaylist(playlist.clone(), Intent::Shuffle));
-                                ui.close();
-                            }
-                            if ui.button("Add to queue").clicked() {
-                                actions
-                                    .push(Action::PlayPlaylist(playlist.clone(), Intent::Append));
-                                ui.close();
-                            }
-                            if playlist.editable {
-                                ui.separator();
-                                if ui.button("Rename…").clicked() {
-                                    actions.push(Action::Ask(super::Dialog::Rename {
-                                        playlist: playlist.clone(),
-                                        name: playlist.name.clone(),
-                                    }));
-                                    ui.close();
-                                }
-                                if ui.button("Delete…").clicked() {
-                                    actions.push(Action::Ask(super::Dialog::Delete(
-                                        playlist.clone(),
-                                    )));
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                }
-                None => {
-                    ui.add_space(4.0);
-                }
-            }
-            ui.add_space(14.0);
-            widgets::caps(ui, "Sources", FAINT);
+    ui.horizontal(|ui| {
+        widgets::caps(ui, "Playlists", FAINT);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.0);
-            for (i, source) in app.sources.iter().enumerate() {
-                let icon = match source.kind {
-                    SourceKind::Local => Icon::Folder,
-                    SourceKind::Server(_) => Icon::Server,
-                };
-                let dot = match &source.albums {
-                    Load::Loading => Some(theme::DEFAULT_ACCENT),
-                    Load::Failed(_) => Some(theme::DANGER),
-                    _ if source.kind == SourceKind::Local && app.scan.is_some() => {
-                        Some(theme::DEFAULT_ACCENT)
-                    }
-                    _ => None,
-                };
-                let response = widgets::nav_item(
-                    ui,
-                    "sources",
-                    icon,
-                    &source.name,
-                    None,
-                    i == app.source,
-                    accent,
-                    dot,
-                );
-                let response = match &source.albums {
-                    Load::Failed(e) => response.on_hover_text(e.as_str()),
-                    _ => response,
-                };
-                if response.clicked() {
-                    actions.push(Action::SelectSource(i));
+            let add = widgets::icon_button(ui, Icon::Plus, 22.0, DIM, "New playlist");
+            widgets::button_menu(&add, |ui| {
+                ui.set_min_width(190.0);
+                if ui.button("New playlist…").clicked() {
+                    actions.push(Action::AddToPlaylist(None, Pick::Tracks(Vec::new())));
+                    ui.close();
                 }
-            }
+                if ui
+                    .button("New automatic playlist…")
+                    .on_hover_text("Fills itself with songs that fit its rules")
+                    .clicked()
+                {
+                    actions.push(Action::Ask(super::Dialog::Smart(Default::default())));
+                    ui.close();
+                }
+            });
         });
-
-    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-        let update = app.updater.available().is_some();
-        let dot = update.then_some(accent);
-        if widgets::nav_item(
+    });
+    ui.add_space(2.0);
+    for smart in &app.smart {
+        let view = View::Smart(smart.id.clone());
+        let on = app.view == view;
+        let response = widgets::nav_item(
             ui,
             "pages",
-            Icon::Settings,
-            "Settings",
+            Icon::Sparkle,
+            &smart.name,
             None,
-            app.view == View::Settings,
+            on,
+            accent,
+            None,
+        );
+        if response.clicked() {
+            actions.push(Action::Navigate(view));
+        }
+        response.context_menu(|ui| {
+            ui.set_min_width(150.0);
+            if ui.button("Edit rules…").clicked() {
+                actions.push(Action::Ask(super::Dialog::Smart(Box::new(smart.clone()))));
+                ui.close();
+            }
+            if ui.button("Delete").clicked() {
+                actions.push(Action::DeleteSmart(smart.id.clone()));
+                ui.close();
+            }
+        });
+    }
+    match &playlists {
+        Some(list) if list.is_empty() && !app.smart.is_empty() => {}
+        Some(list) if list.is_empty() => {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("None yet")
+                    .font(theme::sans(12.5))
+                    .color(FAINT),
+            );
+            ui.add_space(4.0);
+        }
+        Some(list) => {
+            for playlist in list.iter() {
+                let on = matches!(&app.view, View::Playlist(p) if p.id == playlist.id && p.source == playlist.source);
+                let count = playlist.track_count.to_string();
+                let response = widgets::nav_item(
+                    ui,
+                    "pages",
+                    Icon::Playlist,
+                    &playlist.name,
+                    Some(&count),
+                    on,
+                    accent,
+                    None,
+                );
+                if response.clicked() {
+                    actions.push(Action::Navigate(View::Playlist(playlist.clone())));
+                }
+                response.context_menu(|ui| {
+                    ui.set_min_width(170.0);
+                    if ui.button("Play").clicked() {
+                        actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Play));
+                        ui.close();
+                    }
+                    if ui.button("Shuffle").clicked() {
+                        actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Shuffle));
+                        ui.close();
+                    }
+                    if ui.button("Add to queue").clicked() {
+                        actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Append));
+                        ui.close();
+                    }
+                    if playlist.editable {
+                        ui.separator();
+                        if ui.button("Rename…").clicked() {
+                            actions.push(Action::Ask(super::Dialog::Rename {
+                                playlist: playlist.clone(),
+                                name: playlist.name.clone(),
+                            }));
+                            ui.close();
+                        }
+                        if ui.button("Delete…").clicked() {
+                            actions.push(Action::Ask(super::Dialog::Delete(playlist.clone())));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
+        None => {
+            ui.add_space(4.0);
+        }
+    }
+    ui.add_space(14.0);
+    widgets::caps(ui, "Sources", FAINT);
+    ui.add_space(4.0);
+    for (i, source) in app.sources.iter().enumerate() {
+        let icon = match source.kind {
+            SourceKind::Local => Icon::Folder,
+            SourceKind::Server(_) => Icon::Server,
+        };
+        let dot = match &source.albums {
+            Load::Loading => Some(theme::DEFAULT_ACCENT),
+            Load::Failed(_) => Some(theme::DANGER),
+            _ if source.kind == SourceKind::Local && app.scan.is_some() => {
+                Some(theme::DEFAULT_ACCENT)
+            }
+            _ => None,
+        };
+        let response = widgets::nav_item(
+            ui,
+            "sources",
+            icon,
+            &source.name,
+            None,
+            i == app.source,
             accent,
             dot,
-        )
-        .clicked()
-        {
-            actions.push(Action::Navigate(View::Settings));
+        );
+        let response = match &source.albums {
+            Load::Failed(e) => response.on_hover_text(e.as_str()),
+            _ => response,
+        };
+        if response.clicked() {
+            actions.push(Action::SelectSource(i));
         }
-    });
+    }
 }
 
 // --- Player bar --------------------------------------------------------------
@@ -458,6 +636,10 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             pos2(left.right() - 20.0, left.center().y),
             Vec2::splat(32.0),
         );
+        ui.scope_builder(
+            UiBuilder::new().max_rect(button.translate(vec2(-32.0, 0.0))),
+            |ui| track_heart(ui, app, track, 32.0, actions),
+        );
         ui.scope_builder(UiBuilder::new().max_rect(button), |ui| {
             let playlists = app.editable_playlists(&track.source);
             actions.extend(playlist_button(ui, 32.0, &playlists, &|| {
@@ -483,7 +665,7 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             actions.push(Action::Navigate(View::NowPlaying));
         }
         let x = cover_rect.right() + 14.0 - 10.0 * (1.0 - enter);
-        let width = left.right() - x - 44.0;
+        let width = left.right() - x - 74.0;
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(enter);
         let title = painter.layout_job(theme::line_job(
@@ -523,9 +705,9 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
 
     // Centre: transport and position.
-    let centre_w = (full.width() - 330.0 - 300.0).clamp(260.0, 640.0);
+    let centre_w = (full.width() - 330.0 - 330.0).clamp(260.0, 640.0);
     let centre = Rect::from_center_size(
-        pos2(full.center().x + 15.0, full.center().y),
+        pos2(full.center().x, full.center().y),
         vec2(centre_w, full.height()),
     );
     let controls = Rect::from_center_size(
@@ -576,7 +758,7 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 
     // Right: queue and volume.
     let right = Rect::from_min_max(
-        pos2(full.right() - 290.0, full.top()),
+        pos2(full.right() - 330.0, full.top()),
         pos2(full.right() - 22.0, full.bottom()),
     );
     ui.scope_builder(
@@ -626,8 +808,41 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     Action::Navigate(View::AutoDj)
                 });
             }
+            sleep_button(ui, snap.sleep, accent, actions);
         },
     );
+}
+
+/// The moon: stops the music later.
+fn sleep_button(ui: &mut Ui, sleep: Option<Sleep>, accent: Color32, actions: &mut Vec<Action>) {
+    let tip = match sleep {
+        None => "Sleep timer".to_string(),
+        Some(Sleep::EndOfTrack) => "Stops after this track".into(),
+        Some(Sleep::In(left)) => format!("Stops in {} min", (left / 60.0).ceil().max(1.0)),
+    };
+    let button = widgets::toggle_icon(ui, Icon::Moon, 32.0, sleep.is_some(), accent, &tip);
+    widgets::button_menu(&button, |ui| {
+        ui.set_min_width(160.0);
+        let mut choose = |ui: &mut Ui, label: &str, value: Option<Sleep>| {
+            if ui.button(label).clicked() {
+                actions.push(Action::Sleep(value));
+                ui.close();
+            }
+        };
+        if sleep.is_some() {
+            choose(ui, "Turn off", None);
+            ui.separator();
+        }
+        for minutes in [15, 30, 45, 60, 90] {
+            let seconds = f64::from(minutes) * 60.0;
+            choose(
+                ui,
+                &format!("In {minutes} minutes"),
+                Some(Sleep::In(seconds)),
+            );
+        }
+        choose(ui, "After this track", Some(Sleep::EndOfTrack));
+    });
 }
 
 /// Position bar with the elapsed and total time on either side.
@@ -695,7 +910,7 @@ pub(super) fn header(
     extra: impl FnOnce(&mut Ui),
 ) {
     ui.horizontal(|ui| {
-        if app.can_go_back() && !matches!(app.view, View::Albums | View::Artists) {
+        if app.can_go_back() && !matches!(app.view, View::Home | View::Albums | View::Artists) {
             if widgets::icon_button(ui, Icon::Back, 34.0, DIM, "Back").clicked() {
                 actions.push(Action::Back);
             }
@@ -825,6 +1040,36 @@ fn albums_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .cloned()
         .unwrap_or_default();
     if albums.is_empty() {
+        no_music(app, ui, actions);
+        return;
+    }
+    // Sorting thousands of albums every frame would be wasted work.
+    let key = (app.source, app.sort, Arc::as_ptr(&albums) as usize);
+    let albums = match &app.sorted {
+        Some((k, list)) if *k == key => list.clone(),
+        _ => {
+            let list = sorted(&albums, app.sort);
+            app.sorted = Some((key, list.clone()));
+            list
+        }
+    };
+    let playlists = app.editable_playlists(&app.current_source().id.clone());
+    album_grid(
+        ui,
+        &mut app.covers,
+        &app.liked,
+        accent,
+        &albums,
+        "grid",
+        &playlists,
+        actions,
+    );
+}
+
+/// Shown instead of a page while the source has no albums.
+pub(super) fn no_music(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let accent = app.accent;
+    {
         if app.current_source().kind == SourceKind::Local {
             if app.scan.is_some() {
                 let n = app
@@ -860,33 +1105,14 @@ fn albums_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 "The server has no music in its library yet.",
             );
         }
-        return;
     }
-    // Sorting thousands of albums every frame would be wasted work.
-    let key = (app.source, app.sort, Arc::as_ptr(&albums) as usize);
-    let albums = match &app.sorted {
-        Some((k, list)) if *k == key => list.clone(),
-        _ => {
-            let list = sorted(&albums, app.sort);
-            app.sorted = Some((key, list.clone()));
-            list
-        }
-    };
-    let playlists = app.editable_playlists(&app.current_source().id.clone());
-    album_grid(
-        ui,
-        &mut app.covers,
-        accent,
-        &albums,
-        "grid",
-        &playlists,
-        actions,
-    );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn album_grid(
     ui: &mut Ui,
     covers: &mut Covers,
+    liked: &LikedMap,
     accent: Color32,
     albums: &[Album],
     salt: &str,
@@ -909,7 +1135,8 @@ pub(super) fn album_grid(
                     ui.spacing_mut().item_spacing.x = gap;
                     let start = row * cols;
                     for album in &albums[start..(start + cols).min(albums.len())] {
-                        if let Some(action) = album_card(ui, covers, accent, album, card, playlists)
+                        if let Some(action) =
+                            album_card(ui, covers, liked, accent, album, card, playlists)
                         {
                             actions.push(action);
                         }
@@ -920,9 +1147,10 @@ pub(super) fn album_grid(
         });
 }
 
-fn album_card(
+pub(super) fn album_card(
     ui: &mut Ui,
     covers: &mut Covers,
+    liked: &LikedMap,
     accent: Color32,
     album: &Album,
     size: f32,
@@ -980,6 +1208,16 @@ fn album_card(
         theme::black(150),
         "More",
     );
+    let on = album_liked(liked, album);
+    if on {
+        let at = Rect::from_center_size(
+            base.left_top() + vec2(20.0, 20.0 - 4.0 * lift),
+            Vec2::splat(26.0),
+        );
+        ui.painter()
+            .circle_filled(at.center(), 13.0, theme::black(150));
+        icons::paint(ui.painter(), at.shrink(6.0), Icon::Heart, accent);
+    }
     let cover_rect = base;
     if play.clicked() {
         action = Some(Action::PlayAlbum(album.clone(), Intent::Play));
@@ -1008,7 +1246,7 @@ fn album_card(
     );
 
     let mut menu = |ui: &mut Ui| {
-        if let Some(a) = album_menu(ui, album, playlists) {
+        if let Some(a) = album_menu(ui, album, on, playlists) {
             action = Some(a);
         }
     };
@@ -1018,7 +1256,7 @@ fn album_card(
     action
 }
 
-fn album_menu(ui: &mut Ui, album: &Album, playlists: &[Playlist]) -> Option<Action> {
+fn album_menu(ui: &mut Ui, album: &Album, liked: bool, playlists: &[Playlist]) -> Option<Action> {
     let mut action = None;
     ui.set_min_width(170.0);
     for (label, intent) in [
@@ -1034,6 +1272,10 @@ fn album_menu(ui: &mut Ui, album: &Album, playlists: &[Playlist]) -> Option<Acti
     }
     if let Some(a) = playlist_menu(ui, playlists, || Pick::Album(album.clone())) {
         action = Some(a);
+    }
+    if ui.button(heart_label(liked)).clicked() {
+        action = Some(Action::Like(Favourite::Album(album.clone()), !liked));
+        ui.close();
     }
     ui.separator();
     if ui.button("Go to artist").clicked() {
@@ -1230,6 +1472,10 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
                         {
                             actions.push(Action::PlayAlbum(album.clone(), Intent::Append));
                         }
+                        let on = app.likes_album(album);
+                        if heart_button(ui, 34.0, on, accent).clicked() {
+                            actions.push(Action::Like(Favourite::Album(album.clone()), !on));
+                        }
                         let playlists = app.editable_playlists(&album.source);
                         actions.extend(playlist_button(ui, 34.0, &playlists, &|| {
                             Pick::Album(album.clone())
@@ -1266,6 +1512,11 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
                             false,
                             &play,
                             RowExtra::Plain,
+                            Row {
+                                list: &album.id,
+                                index: i,
+                                at: &|k| tracks[k].clone(),
+                            },
                             actions,
                         );
                     }
@@ -1295,8 +1546,17 @@ pub(super) enum RowExtra<'a> {
     Playing,
 }
 
+/// Where a row stands in its list, for selecting several.
+pub(super) struct Row<'a> {
+    /// Names the list as it is shown now.
+    pub list: &'a str,
+    pub index: usize,
+    /// The track of any other row.
+    pub at: &'a dyn Fn(usize) -> Track,
+}
+
 /// The menu of a track, the same wherever the track is shown.
-fn track_menu(
+pub(super) fn track_menu(
     ui: &mut Ui,
     app: &App,
     track: &Track,
@@ -1332,6 +1592,10 @@ fn track_menu(
     actions.extend(playlist_menu(ui, &playlists, || {
         Pick::Tracks(vec![track.clone()])
     }));
+    let on = app.likes_track(track);
+    if entry(ui, heart_label(on)) {
+        actions.push(Action::Like(Favourite::Track(Box::new(track.clone())), !on));
+    }
     match extra {
         RowExtra::Playlist(playlist, index) => {
             if entry(ui, "Remove from playlist") {
@@ -1355,7 +1619,17 @@ fn track_menu(
     if entry(ui, "Go to album") {
         actions.push(Action::GoToAlbum(track.clone()));
     }
-    if entry(ui, "Go to artist") {
+    let people = crate::discover::people(&track.artist, &track.title);
+    if people.len() > 1 {
+        ui.menu_button("Go to artist", |ui| {
+            for name in people {
+                if ui.button(name).clicked() {
+                    actions.push(Action::Navigate(View::Artist(name.to_string())));
+                    ui.close();
+                }
+            }
+        });
+    } else if entry(ui, "Go to artist") {
         actions.push(Action::Navigate(View::Artist(track.artist.clone())));
     }
     if entry(ui, "Details") {
@@ -1374,6 +1648,7 @@ pub(super) fn track_row(
     show_album: bool,
     play: &dyn Fn() -> Action,
     extra: RowExtra,
+    row: Row,
     actions: &mut Vec<Action>,
 ) {
     let accent = app.accent;
@@ -1384,12 +1659,21 @@ pub(super) fn track_row(
         42.0
     };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let selecting = app.selection.active(row.list);
+    let modifiers = ui.input(|i| i.modifiers);
     if response.clicked() {
-        actions.push(play());
+        if modifiers.shift {
+            app.selection.extend(row.list, row.index, row.at);
+        } else if modifiers.command || selecting {
+            app.selection.toggle(row.list, row.index, track.clone());
+        } else {
+            actions.push(play());
+        }
     }
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let selected = app.selection.has(row.list, row.index);
     let more_id = response.id.with("more");
     let hovered = response.contains_pointer()
         || widgets::menu_open(&response)
@@ -1402,8 +1686,9 @@ pub(super) fn track_row(
             .is_some_and(|c| c.id == track.id && c.source == track.source);
         let playing = current && app.snap.state == PlayState::Playing;
         let painter = ui.painter();
-        if current {
-            painter.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(0.08));
+        if current || selected {
+            let strength = if selected { 0.16 } else { 0.08 };
+            painter.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(strength));
         }
         if hover > 0.0 {
             painter.rect_filled(
@@ -1413,14 +1698,35 @@ pub(super) fn track_row(
             );
         }
         let mut x = rect.left() + 12.0;
+        let tick = |ui: &Ui, at: egui::Pos2| {
+            let painter = ui.painter();
+            if selected {
+                painter.circle_filled(at, 9.0, accent);
+                icons::paint(
+                    painter,
+                    Rect::from_center_size(at, Vec2::splat(11.0)),
+                    Icon::Check,
+                    theme::on(accent),
+                );
+            } else {
+                painter.circle_stroke(at, 8.5, egui::Stroke::new(1.5, theme::white(120)));
+            }
+        };
         if show_album {
             let cover = Rect::from_min_size(pos2(x, rect.center().y - 17.0), Vec2::splat(34.0));
             let tex = app.covers.get(&track.source, track.cover.as_deref(), false);
             widgets::cover(ui, cover, tex, &track.album, 4.0);
+            if selecting {
+                ui.painter()
+                    .rect_filled(cover, CornerRadius::same(4), theme::black(150));
+                tick(ui, cover.center());
+            }
             x += 48.0;
         } else {
             let number_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(28.0, height));
-            if current {
+            if selecting {
+                tick(ui, number_rect.center());
+            } else if current {
                 widgets::playing_bars(
                     ui,
                     Rect::from_center_size(number_rect.center(), Vec2::splat(13.0)),
@@ -1446,7 +1752,7 @@ pub(super) fn track_row(
             x += 42.0;
         }
         let painter = ui.painter();
-        let right = rect.right() - 128.0;
+        let right = rect.right() - 160.0;
         let text_w = (right - x - 12.0).max(40.0);
         let title_color = if current {
             theme::mix(accent, TEXT, 0.25)
@@ -1488,10 +1794,37 @@ pub(super) fn track_row(
             );
         }
     }
-    // Adding to the queue and the menu, next to the length.
+    // The heart, adding to the queue and the menu, next to the length.
     let at =
         |x: f32| Rect::from_center_size(pos2(rect.right() - x, rect.center().y), Vec2::splat(30.0));
     let clear = Color32::TRANSPARENT;
+    let liked = app.likes_track(track);
+    let (heart, heart_shown) = if liked {
+        (Icon::Heart, 1.0)
+    } else {
+        (Icon::HeartLine, hover)
+    };
+    let heart_id = response.id.with("heart");
+    let heart_at = at(142.0);
+    let heart = widgets::overlay_button(
+        ui,
+        heart_at,
+        heart_id,
+        heart,
+        heart_shown,
+        clear,
+        heart_label(liked),
+    );
+    if liked {
+        // Over the grey one: favourites carry the accent.
+        icons::paint(ui.painter(), heart_at.shrink(7.8), Icon::Heart, accent);
+    }
+    if heart.clicked() {
+        actions.push(Action::Like(
+            Favourite::Track(Box::new(track.clone())),
+            !liked,
+        ));
+    }
     let add_id = response.id.with("add");
     if widgets::overlay_button(
         ui,
@@ -1507,9 +1840,21 @@ pub(super) fn track_row(
         actions.push(Action::Queue(vec![track.clone()], Intent::Append));
     }
     let more = widgets::overlay_button(ui, at(78.0), more_id, Icon::More, hover, clear, "More");
-    let mut menu = |ui: &mut Ui| track_menu(ui, app, track, play, &extra, actions);
+    let mut select = false;
+    let mut menu = |ui: &mut Ui| {
+        track_menu(ui, app, track, play, &extra, actions);
+        let label = if selected { "Deselect" } else { "Select" };
+        let hint = "Ctrl and Shift with a click do the same";
+        if ui.button(label).on_hover_text(hint).clicked() {
+            select = true;
+            ui.close();
+        }
+    };
     response.context_menu(&mut menu);
     widgets::button_menu(&more, &mut menu);
+    if select {
+        app.selection.toggle(row.list, row.index, track.clone());
+    }
 }
 
 // --- Artists -------------------------------------------------------------------------
@@ -1654,6 +1999,7 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
     let mut wanted = None;
     let mut mix = false;
     let mut chosen = None;
+    let mut liked = None;
     let playlists = app.editable_playlists(&app.current_source().id.clone());
     header(app, ui, name, &detail, actions, |ui| {
         if has {
@@ -1686,9 +2032,33 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
             }
             let more = widgets::icon_button(ui, Icon::More, 34.0, DIM, "More");
             widgets::button_menu(&more, |ui| chosen = artist_menu(ui, &n, &playlists));
+            let on = app.likes_artist(name);
+            if heart_button(ui, 34.0, on, accent).clicked() {
+                liked = Some(!on);
+            }
         }
     });
     actions.extend(chosen);
+    if let Some(on) = liked {
+        actions.push(Action::LikeArtist(n.clone(), on));
+    }
+    if app.related.0 == name && !app.related.1.is_empty() {
+        widgets::caps(ui, "Related artists", FAINT);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for other in &app.related.1 {
+                // As many as fit on one line.
+                if ui.available_width() < 150.0 {
+                    break;
+                }
+                if widgets::chip(ui, other, false, accent).clicked() {
+                    actions.push(Action::Navigate(View::Artist(other.clone())));
+                }
+            }
+        });
+        ui.add_space(20.0);
+    }
     if mix {
         actions.push(Action::StartDj(Seed::Artist(n.clone())));
     }
@@ -1709,6 +2079,7 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
     album_grid(
         ui,
         &mut app.covers,
+        &app.liked,
         accent,
         &albums,
         "artist-grid",
@@ -1780,6 +2151,7 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         album_grid(
             ui,
             &mut app.covers,
+            &app.liked,
             accent,
             &albums,
             "filtered",
@@ -1831,9 +2203,15 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for album in row {
-                            if let Some(a) =
-                                album_card(ui, &mut app.covers, accent, album, card, &playlists)
-                            {
+                            if let Some(a) = album_card(
+                                ui,
+                                &mut app.covers,
+                                &app.liked,
+                                accent,
+                                album,
+                                card,
+                                &playlists,
+                            ) {
                                 actions.push(a);
                             }
                         }
@@ -1860,6 +2238,11 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                             true,
                             &play,
                             RowExtra::Plain,
+                            Row {
+                                list: &format!("search {query}"),
+                                index: i,
+                                at: &|k| tracks[k].clone(),
+                            },
                             actions,
                         );
                     }
@@ -1975,8 +2358,8 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 
     // Lyrics and details, top right.
     let tools = Rect::from_min_size(
-        pos2(area.right() - 168.0, area.top() - 6.0),
-        vec2(168.0, 38.0),
+        pos2(area.right() - 210.0, area.top() - 6.0),
+        vec2(210.0, 38.0),
     );
     ui.scope_builder(
         UiBuilder::new()
@@ -1999,6 +2382,7 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             actions.extend(playlist_button(ui, 34.0, &playlists, &|| {
                 Pick::Tracks(vec![track.clone()])
             }));
+            track_heart(ui, app, &track, 34.0, actions);
         },
     );
 
@@ -2636,6 +3020,8 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     }
     let row_h = 52.0;
+    let mut list_top = None;
+    let clip = ui.available_rect_before_wrap();
     egui::ScrollArea::vertical()
         .id_salt("queue")
         .auto_shrink([false, false])
@@ -2644,7 +3030,13 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             for i in range {
                 let track = &snap.queue[i];
                 let width = ui.available_width() - 6.0;
-                let (rect, response) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(width, row_h), Sense::click_and_drag());
+                list_top.get_or_insert(rect.top() - i as f32 * row_h);
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    app.queue_drag = Some(i);
+                }
+                let dragged = app.queue_drag == Some(i);
                 let current = snap.index == Some(i);
                 let hover = widgets::anim(
                     ui.ctx(),
@@ -2669,6 +3061,20 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 );
                 let tex = app.covers.get(&track.source, track.cover.as_deref(), false);
                 widgets::cover(ui, cover, tex, &track.album, 5.0);
+                let grip = if dragged { 1.0 } else { hover };
+                if grip > 0.0 && snap.queue.len() > 1 {
+                    ui.painter().rect_filled(
+                        cover,
+                        CornerRadius::same(5),
+                        theme::black(130).gamma_multiply(grip),
+                    );
+                    icons::paint(
+                        ui.painter(),
+                        cover.shrink(10.0),
+                        Icon::Grip,
+                        TEXT.gamma_multiply(grip),
+                    );
+                }
                 let past = snap.index.is_some_and(|c| i < c);
                 let x = cover.right() + 12.0;
                 let text_w = rect.right() - x - 40.0;
@@ -2726,5 +3132,65 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     track_menu(ui, app, track, &play, &RowExtra::Queue(i), actions)
                 });
             }
+            if app.queue_drag.is_some() {
+                scroll_at_edges(ui, clip);
+            }
         });
+    if let Some(from) = app.queue_drag
+        && let Some(to) = drop_line(ui, list_top, row_h, snap.queue.len(), clip, accent)
+    {
+        app.queue_drag = None;
+        if to != from && to != from + 1 {
+            actions.push(Action::Player(Command::Move { from, to }));
+        }
+    }
+}
+
+/// Scrolls a list while something is dragged along its upper or lower edge.
+pub(super) fn scroll_at_edges(ui: &mut Ui, clip: Rect) {
+    const EDGE: f32 = 44.0;
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    let speed = if pos.y < clip.top() + EDGE {
+        (clip.top() + EDGE - pos.y).min(EDGE)
+    } else if pos.y > clip.bottom() - EDGE {
+        -(pos.y - clip.bottom() + EDGE).min(EDGE)
+    } else {
+        return;
+    };
+    let time = ui.input(|i| i.stable_dt).min(0.05);
+    ui.scroll_with_delta_animation(
+        vec2(0.0, speed * 14.0 * time),
+        egui::style::ScrollAnimation::none(),
+    );
+    ui.ctx().request_repaint();
+}
+
+/// While a row is dragged, a line shows where it will land. Returns the row
+/// it goes before once it is let go.
+pub(super) fn drop_line(
+    ui: &Ui,
+    list_top: Option<f32>,
+    row: f32,
+    rows: usize,
+    clip: Rect,
+    accent: Color32,
+) -> Option<usize> {
+    let (pos, released) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released()));
+    let (Some(top), Some(pos)) = (list_top, pos) else {
+        return None;
+    };
+    let to = (((pos.y - top) / row).round().max(0.0) as usize).min(rows);
+    let y = (top + to as f32 * row).clamp(clip.top(), clip.bottom());
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            pos2(clip.left(), y - 1.0),
+            pos2(clip.right() - 8.0, y + 1.0),
+        ),
+        CornerRadius::same(1),
+        accent,
+    );
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    released.then_some(to)
 }

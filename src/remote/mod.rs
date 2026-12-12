@@ -160,7 +160,11 @@ mod live {
                 .mix(&Seed::Genre(genre.clone()), 5, &none)
                 .expect("genre mix");
             assert!(!by_genre.is_empty());
-            assert!(by_genre.iter().all(|t| t.genre.as_deref() == Some(genre.as_str())));
+            assert!(
+                by_genre
+                    .iter()
+                    .all(|t| t.genre.as_deref() == Some(genre.as_str()))
+            );
         }
         let like = backend
             .mix(&Seed::Track(Box::new(songs[0].clone())), 5, &none)

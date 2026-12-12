@@ -32,7 +32,10 @@ fn song_order(songs: &[Track], sort: SongSort, filter: &str) -> Vec<u32> {
             .enumerate()
             .filter(|(_, t)| {
                 matcher
-                    .score(&fold(&format!("{} \u{1} {} \u{1} {}", t.title, t.artist, t.album)))
+                    .score(&fold(&format!(
+                        "{} \u{1} {} \u{1} {}",
+                        t.title, t.artist, t.album
+                    )))
                     .is_some()
             })
             .map(|(i, _)| i as u32)
@@ -202,11 +205,17 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                         .collect();
                     Action::PlayTracks(tracks, 0)
                 };
-                if let Some(a) =
-                    views::track_row(app, ui, track, "", true, true, &play, RowExtra::Plain)
-                {
-                    actions.push(a);
-                }
+                views::track_row(
+                    app,
+                    ui,
+                    track,
+                    "",
+                    true,
+                    true,
+                    &play,
+                    RowExtra::Plain,
+                    actions,
+                );
             }
         });
 }
@@ -232,7 +241,13 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
         let size = 200.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         widgets::shadow(ui.painter(), rect, 10.0, 170);
-        mosaic(app, ui, rect, playlist, tracks.as_ref().ok().and_then(|t| t.as_deref()));
+        mosaic(
+            app,
+            ui,
+            rect,
+            playlist,
+            tracks.as_ref().ok().and_then(|t| t.as_deref()),
+        );
         ui.add_space(30.0);
         ui.vertical(|ui| {
             ui.set_min_height(size);
@@ -284,8 +299,14 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
                 {
                     actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Shuffle));
                 }
-                if widgets::pill(ui, "Add to queue", Some(Icon::Plus), PillStyle::Ghost, accent)
-                    .clicked()
+                if widgets::pill(
+                    ui,
+                    "Add to queue",
+                    Some(Icon::Plus),
+                    PillStyle::Ghost,
+                    accent,
+                )
+                .clicked()
                 {
                     actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Append));
                 }
@@ -372,11 +393,7 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
                         RowExtra::Plain
                     };
                     let number = (i + 1).to_string();
-                    if let Some(a) =
-                        views::track_row(app, ui, track, &number, true, true, &play, extra)
-                    {
-                        actions.push(a);
-                    }
+                    views::track_row(app, ui, track, &number, true, true, &play, extra, actions);
                 });
             }
         });
@@ -420,9 +437,10 @@ fn mosaic(app: &mut App, ui: &Ui, rect: Rect, playlist: &Playlist, tracks: Optio
         }
     }
     if covers.len() < 4 {
-        let cover = playlist.cover.clone().or_else(|| {
-            tracks.and_then(|t| t.iter().find_map(|t| t.cover.clone()))
-        });
+        let cover = playlist
+            .cover
+            .clone()
+            .or_else(|| tracks.and_then(|t| t.iter().find_map(|t| t.cover.clone())));
         let tex = app
             .covers
             .get(&playlist.source, cover.as_deref(), true)
@@ -439,16 +457,34 @@ fn mosaic(app: &mut App, ui: &Ui, rect: Rect, playlist: &Playlist, tracks: Optio
         );
         // Only the outer corners are rounded.
         let corners = match n {
-            0 => CornerRadius { nw: r, ..Default::default() },
-            1 => CornerRadius { ne: r, ..Default::default() },
-            2 => CornerRadius { sw: r, ..Default::default() },
-            _ => CornerRadius { se: r, ..Default::default() },
+            0 => CornerRadius {
+                nw: r,
+                ..Default::default()
+            },
+            1 => CornerRadius {
+                ne: r,
+                ..Default::default()
+            },
+            2 => CornerRadius {
+                sw: r,
+                ..Default::default()
+            },
+            _ => CornerRadius {
+                se: r,
+                ..Default::default()
+            },
         };
         match app.covers.get(&playlist.source, cover.as_deref(), false) {
             Some(tex) => egui::Image::new((tex, cell.size()))
                 .corner_radius(corners)
                 .paint_at(ui, cell),
-            None => widgets::wash(ui.painter(), cell, &format!("{}{n}", playlist.name), 0.0, 1.0),
+            None => widgets::wash(
+                ui.painter(),
+                cell,
+                &format!("{}{n}", playlist.name),
+                0.0,
+                1.0,
+            ),
         }
     }
 }
@@ -519,15 +555,29 @@ pub fn dj_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
-                if tile(ui, "Whole library", "Anything, well mixed", "everything", vec2(250.0, 96.0), Some(Icon::Shuffle))
-                    .clicked()
+                if tile(
+                    ui,
+                    "Whole library",
+                    "Anything, well mixed",
+                    "everything",
+                    vec2(250.0, 96.0),
+                    Some(Icon::Shuffle),
+                )
+                .clicked()
                 {
                     actions.push(Action::StartDj(Seed::Everything));
                 }
                 if let Some(track) = &playing {
                     let detail = format!("{} · {}", track.title, track.artist);
-                    if tile(ui, "Like what is playing", &detail, &track.album, vec2(250.0, 96.0), Some(Icon::Disc))
-                        .clicked()
+                    if tile(
+                        ui,
+                        "Like what is playing",
+                        &detail,
+                        &track.album,
+                        vec2(250.0, 96.0),
+                        Some(Icon::Disc),
+                    )
+                    .clicked()
                     {
                         actions.push(Action::StartDj(Seed::Track(Box::new(track.clone()))));
                     }
@@ -617,8 +667,12 @@ fn tile(
             TEXT,
         );
     } else {
-        let detail_g =
-            painter.layout_job(theme::line_job(detail, theme::sans(12.0), theme::white(170), width));
+        let detail_g = painter.layout_job(theme::line_job(
+            detail,
+            theme::sans(12.0),
+            theme::white(170),
+            width,
+        ));
         let top = shown.center().y - (title_g.size().y + detail_g.size().y + 2.0) / 2.0;
         let detail_y = top + title_g.size().y + 2.0;
         painter.galley(pos2(x, top), title_g, TEXT);
@@ -657,22 +711,42 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                     };
                     let detail = match pick {
                         Pick::Album(a) => format!("With the album “{}”.", a.title),
+                        Pick::Albums(a) if !a.is_empty() => {
+                            format!(
+                                "With {} {} by {}.",
+                                a.len(),
+                                plural(a.len(), "album"),
+                                a[0].artist
+                            )
+                        }
                         Pick::Tracks(_) if count > 0 => {
                             format!("With {count} {}.", plural(count, "track"))
                         }
                         _ => "Empty for now; add songs from their menu.".into(),
                     };
-                    if let Some(name) =
-                        name_form(ui, "New playlist", &detail, name, "Create", accent, &mut close)
-                    {
+                    if let Some(name) = name_form(
+                        ui,
+                        "New playlist",
+                        &detail,
+                        name,
+                        "Create",
+                        accent,
+                        &mut close,
+                    ) {
                         actions.push(Action::CreatePlaylist(source.clone(), name, pick.clone()));
                         close = true;
                     }
                 }
                 Dialog::Rename { playlist, name } => {
-                    if let Some(name) =
-                        name_form(ui, "Rename playlist", "", name, "Rename", accent, &mut close)
-                    {
+                    if let Some(name) = name_form(
+                        ui,
+                        "Rename playlist",
+                        "",
+                        name,
+                        "Rename",
+                        accent,
+                        &mut close,
+                    ) {
                         actions.push(Action::EditPlaylist(playlist.clone(), Edit::Rename(name)));
                         close = true;
                     }
@@ -690,8 +764,14 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                     ui.add_space(20.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        if widgets::pill(ui, "Delete", Some(Icon::Trash), PillStyle::Primary, theme::DANGER)
-                            .clicked()
+                        if widgets::pill(
+                            ui,
+                            "Delete",
+                            Some(Icon::Trash),
+                            PillStyle::Primary,
+                            theme::DANGER,
+                        )
+                        .clicked()
                         {
                             actions.push(Action::DeletePlaylist(playlist.clone()));
                             close = true;
@@ -712,7 +792,11 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
 }
 
 fn title(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).font(theme::serif(26.0)).color(TEXT));
+    ui.label(
+        egui::RichText::new(text)
+            .font(theme::serif(26.0))
+            .color(TEXT),
+    );
     ui.add_space(6.0);
 }
 

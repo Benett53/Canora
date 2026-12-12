@@ -90,6 +90,9 @@ pub enum SongSort {
 pub enum Pick {
     Tracks(Vec<Track>),
     Album(Album),
+    /// Every album of an artist in the current source.
+    Artist(String),
+    Albums(Vec<Album>),
     Queue,
 }
 
@@ -156,6 +159,8 @@ pub enum Action {
     ToggleLyrics,
     RetryAlbums(usize),
     Details(Track),
+    /// The album page of a track.
+    GoToAlbum(Track),
     /// Add to a playlist; `None` asks for a new one's name first.
     AddToPlaylist(Option<Playlist>, Pick),
     CreatePlaylist(String, String, Pick),
@@ -590,7 +595,8 @@ impl App {
 
     fn request_playlist(&mut self, playlist: &Playlist, intent: Option<Intent>) {
         let key = (playlist.source.clone(), playlist.id.clone());
-        if let (Some(intent), Some(Load::Ready(tracks))) = (intent, self.playlist_tracks.get(&key)) {
+        if let (Some(intent), Some(Load::Ready(tracks))) = (intent, self.playlist_tracks.get(&key))
+        {
             let tracks = tracks.as_ref().clone();
             self.queue_tracks(tracks, intent);
             return;
@@ -803,6 +809,18 @@ impl App {
                 }
             }
             Action::Details(track) => self.details = Some(track),
+            Action::GoToAlbum(track) => {
+                let album = self
+                    .sources
+                    .iter()
+                    .find(|s| s.id == track.source)
+                    .and_then(|s| s.albums.ready())
+                    .and_then(|all| all.iter().find(|a| a.id == track.album_id).cloned());
+                match album {
+                    Some(album) => self.navigate(View::Album(album)),
+                    None => self.notify("This album is not in the library.".into(), true),
+                }
+            }
             Action::RetryAlbums(index) => {
                 if let Some(source) = self.sources.get_mut(index) {
                     source.albums = Load::Idle;
@@ -814,14 +832,18 @@ impl App {
                 self.load_albums(index);
             }
             Action::AddToPlaylist(target, pick) => {
-                let pick = self.resolve_queue(pick);
+                let pick = self.resolve_pick(pick);
                 let source = match &pick {
                     Pick::Album(a) => a.source.clone(),
                     Pick::Tracks(t) => t
                         .first()
                         .map(|t| t.source.clone())
                         .unwrap_or_else(|| self.current_source().id.clone()),
-                    Pick::Queue => self.current_source().id.clone(),
+                    Pick::Albums(a) => a
+                        .first()
+                        .map(|a| a.source.clone())
+                        .unwrap_or_else(|| self.current_source().id.clone()),
+                    Pick::Artist(_) | Pick::Queue => self.current_source().id.clone(),
                 };
                 match target {
                     Some(playlist) => self.add_to_playlist(playlist, pick),
@@ -837,7 +859,9 @@ impl App {
             Action::CreatePlaylist(source, name, pick) => self.create_playlist(source, name, pick),
             Action::EditPlaylist(playlist, edit) => self.edit_playlist(playlist, edit),
             Action::DeletePlaylist(playlist) => self.delete_playlist(playlist),
-            Action::PlayPlaylist(playlist, intent) => self.request_playlist(&playlist, Some(intent)),
+            Action::PlayPlaylist(playlist, intent) => {
+                self.request_playlist(&playlist, Some(intent))
+            }
             Action::Ask(dialog) => self.dialog = Some(dialog),
             Action::StartDj(seed) => self.start_dj(seed),
             Action::StopDj => {
@@ -849,9 +873,28 @@ impl App {
         }
     }
 
-    /// The queue as a list of tracks from one source: the playing track's.
-    fn resolve_queue(&mut self, pick: Pick) -> Pick {
-        let Pick::Queue = pick else { return pick };
+    /// Albums of an artist in the current source.
+    fn albums_by(&self, name: &str) -> Vec<Album> {
+        self.current_source()
+            .albums
+            .ready()
+            .map(|all| {
+                all.iter()
+                    .filter(|a| a.artist.eq_ignore_ascii_case(name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Replaces what only the window knows: an artist by their albums, the
+    /// queue by its tracks from one source, the playing track's.
+    fn resolve_pick(&mut self, pick: Pick) -> Pick {
+        match pick {
+            Pick::Queue => {}
+            Pick::Artist(name) => return Pick::Albums(self.albums_by(&name)),
+            other => return other,
+        }
         let Some(source) = self
             .snap
             .current()
@@ -1107,16 +1150,8 @@ impl App {
     }
 
     fn play_artist(&mut self, name: String, intent: Intent) {
-        let source = self.current_source();
-        let Some(albums) = source.albums.ready() else {
-            return;
-        };
-        let albums: Vec<Album> = albums
-            .iter()
-            .filter(|a| a.artist.eq_ignore_ascii_case(&name))
-            .cloned()
-            .collect();
-        let Some(backend) = self.registry.get(&source.id) else {
+        let albums = self.albums_by(&name);
+        let Some(backend) = self.registry.get(&self.current_source().id) else {
             return;
         };
         self.notify(format!("Loading {name}…"), false);
@@ -1188,7 +1223,8 @@ impl App {
                 Job::Scanned(count) => {
                     self.scan = None;
                     self.songs.remove(LOCAL_SOURCE);
-                    self.playlist_tracks.retain(|(source, _), _| source != LOCAL_SOURCE);
+                    self.playlist_tracks
+                        .retain(|(source, _), _| source != LOCAL_SOURCE);
                     // Album ids of rescanned files are stable; only the list
                     // and the covers of changed files need reloading.
                     self.tracks.retain(|(source, _), _| source != LOCAL_SOURCE);
@@ -1987,6 +2023,58 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Development aid: `CANORA_SCRIPT` plays mouse input into the window, as
+/// `seconds verb x y` steps separated by `;`. Verbs: move, left, right,
+/// down, up. Only this window sees the events.
+#[cfg(debug_assertions)]
+fn debug_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    use std::sync::{Mutex, OnceLock};
+    type Step = (f32, String, egui::Pos2);
+    static STEPS: OnceLock<(Instant, Mutex<VecDeque<Step>>)> = OnceLock::new();
+    let (start, steps) = STEPS.get_or_init(|| {
+        let script = std::env::var("CANORA_SCRIPT").unwrap_or_default();
+        let steps = script
+            .split(';')
+            .filter_map(|step| {
+                let mut words = step.split_whitespace();
+                let at = words.next()?.parse().ok()?;
+                let verb = words.next()?.to_string();
+                let x = words.next()?.parse().ok()?;
+                let y = words.next()?.parse().ok()?;
+                Some((at, verb, egui::pos2(x, y)))
+            })
+            .collect();
+        (Instant::now(), Mutex::new(steps))
+    });
+    let mut steps = steps.lock().unwrap();
+    let Some((at, _, _)) = steps.front() else {
+        return;
+    };
+    ctx.request_repaint_after(Duration::from_millis(30));
+    if start.elapsed().as_secs_f32() < *at {
+        return;
+    }
+    let Some((_, verb, pos)) = steps.pop_front() else {
+        return;
+    };
+    let (button, presses): (_, &[bool]) = match verb.as_str() {
+        "left" => (egui::PointerButton::Primary, &[true, false]),
+        "right" => (egui::PointerButton::Secondary, &[true, false]),
+        "down" => (egui::PointerButton::Primary, &[true]),
+        "up" => (egui::PointerButton::Primary, &[false]),
+        _ => (egui::PointerButton::Primary, &[]),
+    };
+    raw.events.push(egui::Event::PointerMoved(pos));
+    for &pressed in presses {
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+}
+
 /// Genres by album count and the decades the albums come from.
 fn facets(albums: &[Album]) -> (Vec<(String, usize)>, Vec<u32>) {
     let mut genres: HashMap<String, (String, usize)> = HashMap::new();
@@ -2012,7 +2100,14 @@ fn pick_tracks(backend: &dyn crate::source::Backend, pick: Pick) -> Result<Vec<T
     match pick {
         Pick::Tracks(t) => Ok(t),
         Pick::Album(a) => backend.album_tracks(&a.id),
-        Pick::Queue => Ok(Vec::new()),
+        Pick::Albums(albums) => {
+            let mut tracks = Vec::new();
+            for album in &albums {
+                tracks.append(&mut backend.album_tracks(&album.id)?);
+            }
+            Ok(tracks)
+        }
+        Pick::Artist(_) | Pick::Queue => Ok(Vec::new()),
     }
 }
 
@@ -2027,6 +2122,11 @@ pub fn plural(n: usize, word: &str) -> String {
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         theme::BASE.to_normalized_gamma_f32()
+    }
+
+    #[cfg(debug_assertions)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        debug_script(ctx, raw);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

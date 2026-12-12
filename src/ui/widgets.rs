@@ -97,6 +97,52 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32, tooltip: 
     }
 }
 
+/// A small round button laid over a row or a card. It always takes clicks in
+/// `rect`; `shown` (0 to 1) is how visible it is.
+pub fn overlay_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    icon: Icon,
+    shown: f32,
+    back: Color32,
+    tooltip: &str,
+) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    if shown > 0.0 {
+        let hover = anim(ui.ctx(), id.with("hover"), response.hovered(), 0.14);
+        let radius = rect.width() * 0.5;
+        ui.painter()
+            .circle_filled(rect.center(), radius, back.gamma_multiply(shown));
+        ui.painter().circle_filled(
+            rect.center(),
+            radius,
+            theme::hover().gamma_multiply(hover * shown),
+        );
+        icons::paint(
+            ui.painter(),
+            rect.shrink(rect.width() * 0.26),
+            icon,
+            theme::mix(DIM, TEXT, hover).gamma_multiply(shown),
+        );
+    }
+    response.on_hover_text(tooltip)
+}
+
+/// Whether a menu belonging to `response` is open.
+pub fn menu_open(response: &Response) -> bool {
+    egui::Popup::is_id_open(&response.ctx, egui::Popup::default_response_id(response))
+}
+
+/// A menu below a button; left and right click both open it.
+pub fn button_menu(button: &Response, content: impl FnOnce(&mut Ui)) {
+    let toggle = button.clicked() || button.secondary_clicked();
+    egui::Popup::menu(button)
+        .open_memory(toggle.then_some(egui::SetOpenCommand::Toggle))
+        .gap(4.0)
+        .show(content);
+}
+
 /// A toggle icon: accent when on, with a small dot underneath.
 pub fn toggle_icon(
     ui: &mut Ui,
@@ -477,7 +523,11 @@ pub fn wash(painter: &Painter, rect: Rect, seed: &str, radius: f32, light: f32) 
     let a = hsl(hue, 0.32, 0.22 * light);
     let b = hsl((hue + 40.0) % 360.0, 0.38, 0.11 * light);
     // The rim takes the middle tone so the inset gradient has no hard edge.
-    painter.rect_filled(rect, CornerRadius::same(radius as u8), theme::mix(a, b, 0.6));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(radius as u8),
+        theme::mix(a, b, 0.6),
+    );
     // Diagonal wash, inset so it stays inside the rounded corners.
     let inner = rect.shrink(radius * 0.3);
     let mut mesh = Mesh::default();

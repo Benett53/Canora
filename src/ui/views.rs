@@ -85,7 +85,9 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 View::Artist(name) => artist_page(app, ui, &name, actions),
                 View::Album(album) => album_page(app, ui, &album, actions),
                 View::Songs => super::lists::songs_page(app, ui, actions),
-                View::Playlist(playlist) => super::lists::playlist_page(app, ui, &playlist, actions),
+                View::Playlist(playlist) => {
+                    super::lists::playlist_page(app, ui, &playlist, actions)
+                }
                 View::AutoDj => super::lists::dj_page(app, ui, actions),
                 View::Search => search_page(app, ui, actions),
                 View::NowPlaying => now_playing(app, ui, actions),
@@ -449,6 +451,19 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         pos2(full.left() + 330.0, full.bottom()),
     );
     if let Some(track) = &track {
+        // Everything but the cover, the artist and the button only has a menu.
+        ui.interact(left, ui.id().with("bar-track"), Sense::click())
+            .context_menu(|ui| playing_menu(ui, app, track, actions));
+        let button = Rect::from_center_size(
+            pos2(left.right() - 20.0, left.center().y),
+            Vec2::splat(32.0),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(button), |ui| {
+            let playlists = app.editable_playlists(&track.source);
+            actions.extend(playlist_button(ui, 32.0, &playlists, &|| {
+                Pick::Tracks(vec![track.clone()])
+            }));
+        });
         // A new track slides in from the left.
         let enter = widgets::since(ui.ctx(), app.track_since, 0.4);
         let cover_rect =
@@ -463,11 +478,12 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         let tex = app.covers.get(&track.source, track.cover.as_deref(), false);
         widgets::cover(ui, shown, tex, &track.album, 6.0);
         let click = ui.interact(cover_rect, ui.id().with("bar-cover"), Sense::click());
+        click.context_menu(|ui| playing_menu(ui, app, track, actions));
         if click.on_hover_text("Now playing").clicked() {
             actions.push(Action::Navigate(View::NowPlaying));
         }
         let x = cover_rect.right() + 14.0 - 10.0 * (1.0 - enter);
-        let width = left.right() - x - 8.0;
+        let width = left.right() - x - 44.0;
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(enter);
         let title = painter.layout_job(theme::line_job(
@@ -492,6 +508,7 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         if artist_click.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        artist_click.context_menu(|ui| playing_menu(ui, app, track, actions));
         if artist_click.clicked() {
             actions.push(Action::Navigate(View::Artist(track.artist.clone())));
         }
@@ -601,8 +618,7 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 Some(dj) => format!("Auto DJ: {} (click to stop)", dj.seed.label()),
                 None => "Auto DJ".to_string(),
             };
-            if widgets::toggle_icon(ui, Icon::Radio, 32.0, app.dj.is_some(), accent, &tip)
-                .clicked()
+            if widgets::toggle_icon(ui, Icon::Radio, 32.0, app.dj.is_some(), accent, &tip).clicked()
             {
                 actions.push(if app.dj.is_some() {
                     Action::StopDj
@@ -857,7 +873,15 @@ fn albums_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
     };
     let playlists = app.editable_playlists(&app.current_source().id.clone());
-    album_grid(ui, &mut app.covers, accent, &albums, "grid", &playlists, actions);
+    album_grid(
+        ui,
+        &mut app.covers,
+        accent,
+        &albums,
+        "grid",
+        &playlists,
+        actions,
+    );
 }
 
 pub(super) fn album_grid(
@@ -913,7 +937,11 @@ fn album_card(
     let disc_home =
         Rect::from_center_size(base.right_bottom() - vec2(30.0, 30.0), Vec2::splat(42.0));
     let play = ui.interact(disc_home, response.id.with("play"), Sense::click());
-    let hovered = response.hovered() || play.hovered();
+    let more_rect = Rect::from_center_size(base.right_top() + vec2(-24.0, 24.0), Vec2::splat(32.0));
+    let more_id = response.id.with("more");
+    let menu_open =
+        widgets::menu_open(&response) || egui::Popup::is_id_open(ui.ctx(), more_id.with("popup"));
+    let hovered = response.contains_pointer() || menu_open;
     let ctx = ui.ctx().clone();
     // On hover the cover lifts a little and its play button rises into view.
     let lift = widgets::anim(&ctx, response.id.with("lift"), hovered, 0.2);
@@ -943,6 +971,15 @@ fn album_card(
             theme::on(accent).gamma_multiply(lift),
         );
     }
+    let more = widgets::overlay_button(
+        ui,
+        more_rect.translate(vec2(0.0, -4.0 * lift)),
+        more_id,
+        Icon::More,
+        lift,
+        theme::black(150),
+        "More",
+    );
     let cover_rect = base;
     if play.clicked() {
         action = Some(Action::PlayAlbum(album.clone(), Intent::Play));
@@ -970,11 +1007,14 @@ fn album_card(
         DIM,
     );
 
-    response.context_menu(|ui| {
+    let mut menu = |ui: &mut Ui| {
         if let Some(a) = album_menu(ui, album, playlists) {
             action = Some(a);
         }
-    });
+    };
+    response.context_menu(&mut menu);
+    play.context_menu(&mut menu);
+    widgets::button_menu(&more, &mut menu);
     action
 }
 
@@ -1011,25 +1051,74 @@ pub(super) fn playlist_menu(
 ) -> Option<Action> {
     let mut action = None;
     ui.menu_button("Add to playlist", |ui| {
-        ui.set_min_width(180.0);
-        if ui.button("New playlist…").clicked() {
-            action = Some(Action::AddToPlaylist(None, pick()));
+        action = playlist_choices(ui, playlists, &pick);
+    });
+    action
+}
+
+/// A new playlist or one of `playlists`.
+fn playlist_choices(
+    ui: &mut Ui,
+    playlists: &[Playlist],
+    pick: &dyn Fn() -> Pick,
+) -> Option<Action> {
+    let mut action = None;
+    ui.set_min_width(180.0);
+    if ui.button("New playlist…").clicked() {
+        action = Some(Action::AddToPlaylist(None, pick()));
+        ui.close();
+    }
+    if !playlists.is_empty() {
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for playlist in playlists {
+                    if ui.button(&playlist.name).clicked() {
+                        action = Some(Action::AddToPlaylist(Some(playlist.clone()), pick()));
+                        ui.close();
+                    }
+                }
+            });
+    }
+    action
+}
+
+/// The "Add to playlist" button with its list of playlists.
+fn playlist_button(
+    ui: &mut Ui,
+    size: f32,
+    playlists: &[Playlist],
+    pick: &dyn Fn() -> Pick,
+) -> Option<Action> {
+    let mut action = None;
+    let button = widgets::icon_button(ui, Icon::AddTo, size, DIM, "Add to playlist");
+    widgets::button_menu(&button, |ui| action = playlist_choices(ui, playlists, pick));
+    action
+}
+
+fn artist_menu(ui: &mut Ui, name: &str, playlists: &[Playlist]) -> Option<Action> {
+    let mut action = None;
+    ui.set_min_width(170.0);
+    for (label, intent) in [
+        ("Play all", Intent::Play),
+        ("Shuffle", Intent::Shuffle),
+        ("Play next", Intent::Next),
+        ("Add to queue", Intent::Append),
+    ] {
+        if ui.button(label).clicked() {
+            action = Some(Action::PlayArtist(name.to_string(), intent));
             ui.close();
         }
-        if !playlists.is_empty() {
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    for playlist in playlists {
-                        if ui.button(&playlist.name).clicked() {
-                            action = Some(Action::AddToPlaylist(Some(playlist.clone()), pick()));
-                            ui.close();
-                        }
-                    }
-                });
-        }
-    });
+    }
+    if let Some(a) = playlist_menu(ui, playlists, || Pick::Artist(name.to_string())) {
+        action = Some(a);
+    }
+    ui.separator();
+    if ui.button("Artist mix").clicked() {
+        action = Some(Action::StartDj(Seed::Artist(name.to_string())));
+        ui.close();
+    }
     action
 }
 
@@ -1141,6 +1230,10 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
                         {
                             actions.push(Action::PlayAlbum(album.clone(), Intent::Append));
                         }
+                        let playlists = app.editable_playlists(&album.source);
+                        actions.extend(playlist_button(ui, 34.0, &playlists, &|| {
+                            Pick::Album(album.clone())
+                        }));
                     });
                 });
             });
@@ -1164,7 +1257,7 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
                             (i + 1).to_string()
                         };
                         let play = || Action::PlayTracks(tracks.to_vec(), i);
-                        if let Some(a) = track_row(
+                        track_row(
                             app,
                             ui,
                             track,
@@ -1173,9 +1266,8 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
                             false,
                             &play,
                             RowExtra::Plain,
-                        ) {
-                            actions.push(a);
-                        }
+                            actions,
+                        );
                     }
                 }
                 Some(Load::Failed(e)) => {
@@ -1197,6 +1289,78 @@ pub(super) enum RowExtra<'a> {
     Plain,
     /// The row is entry `.1` of an editable playlist.
     Playlist(&'a Playlist, usize),
+    /// The row is this entry of the queue.
+    Queue(usize),
+    /// Not a row: the playing track, in the player bar and Now playing.
+    Playing,
+}
+
+/// The menu of a track, the same wherever the track is shown.
+fn track_menu(
+    ui: &mut Ui,
+    app: &App,
+    track: &Track,
+    play: &dyn Fn() -> Action,
+    extra: &RowExtra,
+    actions: &mut Vec<Action>,
+) {
+    let entry = |ui: &mut Ui, label: &str| {
+        let clicked = ui.button(label).clicked();
+        if clicked {
+            ui.close();
+        }
+        clicked
+    };
+    ui.set_min_width(170.0);
+    if !matches!(extra, RowExtra::Playing) {
+        if entry(ui, "Play") {
+            actions.push(play());
+        }
+        // In the queue this moves the track instead of adding it twice.
+        let current = matches!(extra, RowExtra::Queue(i) if app.snap.index == Some(*i));
+        if !current && entry(ui, "Play next") {
+            if let RowExtra::Queue(i) = extra {
+                actions.push(Action::Player(Command::Remove(*i)));
+            }
+            actions.push(Action::Queue(vec![track.clone()], Intent::Next));
+        }
+        if !matches!(extra, RowExtra::Queue(_)) && entry(ui, "Add to queue") {
+            actions.push(Action::Queue(vec![track.clone()], Intent::Append));
+        }
+    }
+    let playlists = app.editable_playlists(&track.source);
+    actions.extend(playlist_menu(ui, &playlists, || {
+        Pick::Tracks(vec![track.clone()])
+    }));
+    match extra {
+        RowExtra::Playlist(playlist, index) => {
+            if entry(ui, "Remove from playlist") {
+                actions.push(Action::EditPlaylist(
+                    (*playlist).clone(),
+                    super::Edit::Remove(*index),
+                ));
+            }
+        }
+        RowExtra::Queue(index) => {
+            if entry(ui, "Remove from queue") {
+                actions.push(Action::Player(Command::Remove(*index)));
+            }
+        }
+        RowExtra::Plain | RowExtra::Playing => {}
+    }
+    ui.separator();
+    if entry(ui, "Auto DJ from this song") {
+        actions.push(Action::StartDj(Seed::Track(Box::new(track.clone()))));
+    }
+    if entry(ui, "Go to album") {
+        actions.push(Action::GoToAlbum(track.clone()));
+    }
+    if entry(ui, "Go to artist") {
+        actions.push(Action::Navigate(View::Artist(track.artist.clone())));
+    }
+    if entry(ui, "Details") {
+        actions.push(Action::Details(track.clone()));
+    }
 }
 
 /// One row of a track list. Clicking does what `play` returns.
@@ -1210,7 +1374,8 @@ pub(super) fn track_row(
     show_album: bool,
     play: &dyn Fn() -> Action,
     extra: RowExtra,
-) -> Option<Action> {
+    actions: &mut Vec<Action>,
+) {
     let accent = app.accent;
     let width = ui.available_width();
     let height = if show_artist || show_album {
@@ -1219,22 +1384,23 @@ pub(super) fn track_row(
         42.0
     };
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let mut action = None;
     if response.clicked() {
-        action = Some(play());
+        actions.push(play());
     }
-    if ui.is_rect_visible(rect) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let more_id = response.id.with("more");
+    let hovered = response.contains_pointer()
+        || widgets::menu_open(&response)
+        || egui::Popup::is_id_open(ui.ctx(), more_id.with("popup"));
+    let hover = widgets::anim(ui.ctx(), response.id.with("hover"), hovered, 0.14);
+    {
         let current = app
             .snap
             .current()
             .is_some_and(|c| c.id == track.id && c.source == track.source);
         let playing = current && app.snap.state == PlayState::Playing;
-        let hover = widgets::anim(
-            ui.ctx(),
-            response.id.with("hover"),
-            response.hovered(),
-            0.14,
-        );
         let painter = ui.painter();
         if current {
             painter.rect_filled(rect, CornerRadius::same(8), accent.gamma_multiply(0.08));
@@ -1280,7 +1446,7 @@ pub(super) fn track_row(
             x += 42.0;
         }
         let painter = ui.painter();
-        let right = rect.right() - 70.0;
+        let right = rect.right() - 128.0;
         let text_w = (right - x - 12.0).max(40.0);
         let title_color = if current {
             theme::mix(accent, TEXT, 0.25)
@@ -1322,48 +1488,28 @@ pub(super) fn track_row(
             );
         }
     }
-    response.context_menu(|ui| {
-        ui.set_min_width(170.0);
-        if ui.button("Play").clicked() {
-            action = Some(play());
-            ui.close();
-        }
-        if ui.button("Play next").clicked() {
-            action = Some(Action::Queue(vec![track.clone()], Intent::Next));
-            ui.close();
-        }
-        if ui.button("Add to queue").clicked() {
-            action = Some(Action::Queue(vec![track.clone()], Intent::Append));
-            ui.close();
-        }
-        let playlists = app.editable_playlists(&track.source);
-        if let Some(a) = playlist_menu(ui, &playlists, || Pick::Tracks(vec![track.clone()])) {
-            action = Some(a);
-        }
-        if let RowExtra::Playlist(playlist, index) = &extra
-            && ui.button("Remove from playlist").clicked()
-        {
-            action = Some(Action::EditPlaylist(
-                (*playlist).clone(),
-                super::Edit::Remove(*index),
-            ));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Auto DJ from this song").clicked() {
-            action = Some(Action::StartDj(Seed::Track(Box::new(track.clone()))));
-            ui.close();
-        }
-        if ui.button("Go to artist").clicked() {
-            action = Some(Action::Navigate(View::Artist(track.artist.clone())));
-            ui.close();
-        }
-        if ui.button("Details").clicked() {
-            action = Some(Action::Details(track.clone()));
-            ui.close();
-        }
-    });
-    action
+    // Adding to the queue and the menu, next to the length.
+    let at =
+        |x: f32| Rect::from_center_size(pos2(rect.right() - x, rect.center().y), Vec2::splat(30.0));
+    let clear = Color32::TRANSPARENT;
+    let add_id = response.id.with("add");
+    if widgets::overlay_button(
+        ui,
+        at(110.0),
+        add_id,
+        Icon::Plus,
+        hover,
+        clear,
+        "Add to queue",
+    )
+    .clicked()
+    {
+        actions.push(Action::Queue(vec![track.clone()], Intent::Append));
+    }
+    let more = widgets::overlay_button(ui, at(78.0), more_id, Icon::More, hover, clear, "More");
+    let mut menu = |ui: &mut Ui| track_menu(ui, app, track, play, &extra, actions);
+    response.context_menu(&mut menu);
+    widgets::button_menu(&more, &mut menu);
 }
 
 // --- Artists -------------------------------------------------------------------------
@@ -1389,7 +1535,8 @@ fn artists_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     }
     let source = app.current_source().id.clone();
-    artist_grid(ui, &mut app.covers, &source, &artists, actions);
+    let playlists = app.editable_playlists(&source);
+    artist_grid(ui, &mut app.covers, &source, &artists, &playlists, actions);
 }
 
 fn artist_grid(
@@ -1397,6 +1544,7 @@ fn artist_grid(
     covers: &mut Covers,
     source: &str,
     artists: &[Artist],
+    playlists: &[Playlist],
     actions: &mut Vec<Action>,
 ) {
     let width = ui.available_width() - 6.0;
@@ -1422,11 +1570,15 @@ fn artist_grid(
                         }
                         let portrait = Rect::from_min_size(rect.min, Vec2::splat(card));
                         let tex = covers.get(source, artist.cover.as_deref(), false);
-                        if response.hovered() {
+                        let more_id = response.id.with("more");
+                        let hovered = response.contains_pointer()
+                            || widgets::menu_open(&response)
+                            || egui::Popup::is_id_open(ui.ctx(), more_id.with("popup"));
+                        if hovered {
                             widgets::shadow(ui.painter(), portrait, card / 2.0, 150);
                         }
                         widgets::cover(ui, portrait, tex, &artist.name, (card / 2.0).min(255.0));
-                        if response.hovered() {
+                        if hovered {
                             ui.painter().circle_stroke(
                                 portrait.center(),
                                 card / 2.0,
@@ -1460,6 +1612,22 @@ fn artist_grid(
                         if response.clicked() {
                             actions.push(Action::Navigate(View::Artist(artist.name.clone())));
                         }
+                        let more = widgets::overlay_button(
+                            ui,
+                            Rect::from_center_size(
+                                portrait.right_top() + vec2(-18.0, 18.0),
+                                Vec2::splat(32.0),
+                            ),
+                            more_id,
+                            Icon::More,
+                            if hovered { 1.0 } else { 0.0 },
+                            theme::black(150),
+                            "More",
+                        );
+                        let mut menu =
+                            |ui: &mut Ui| actions.extend(artist_menu(ui, &artist.name, playlists));
+                        response.context_menu(&mut menu);
+                        widgets::button_menu(&more, &mut menu);
                     }
                 });
             }
@@ -1485,6 +1653,8 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
     let n = name.to_string();
     let mut wanted = None;
     let mut mix = false;
+    let mut chosen = None;
+    let playlists = app.editable_playlists(&app.current_source().id.clone());
     header(app, ui, name, &detail, actions, |ui| {
         if has {
             if widgets::pill(
@@ -1502,14 +1672,23 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
             {
                 wanted = Some(Intent::Play);
             }
-            if widgets::pill(ui, "Artist mix", Some(Icon::Radio), PillStyle::Ghost, accent)
-                .on_hover_text("Auto DJ: this artist and others like them")
-                .clicked()
+            if widgets::pill(
+                ui,
+                "Artist mix",
+                Some(Icon::Radio),
+                PillStyle::Ghost,
+                accent,
+            )
+            .on_hover_text("Auto DJ: this artist and others like them")
+            .clicked()
             {
                 mix = true;
             }
+            let more = widgets::icon_button(ui, Icon::More, 34.0, DIM, "More");
+            widgets::button_menu(&more, |ui| chosen = artist_menu(ui, &n, &playlists));
         }
     });
+    actions.extend(chosen);
     if mix {
         actions.push(Action::StartDj(Seed::Artist(n.clone())));
     }
@@ -1527,8 +1706,15 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
         );
         return;
     }
-    let playlists = app.editable_playlists(&app.current_source().id.clone());
-    album_grid(ui, &mut app.covers, accent, &albums, "artist-grid", &playlists, actions);
+    album_grid(
+        ui,
+        &mut app.covers,
+        accent,
+        &albums,
+        "artist-grid",
+        &playlists,
+        actions,
+    );
 }
 
 // --- Search ---------------------------------------------------------------------------
@@ -1591,7 +1777,15 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         );
         ui.add_space(8.0);
         let playlists = app.editable_playlists(&app.current_source().id.clone());
-        album_grid(ui, &mut app.covers, accent, &albums, "filtered", &playlists, actions);
+        album_grid(
+            ui,
+            &mut app.covers,
+            accent,
+            &albums,
+            "filtered",
+            &playlists,
+            actions,
+        );
         return;
     }
 
@@ -1613,9 +1807,14 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     for artist in artists.iter() {
-                        if widgets::chip(ui, &artist.name, false, accent).clicked() {
+                        let chip = widgets::chip(ui, &artist.name, false, accent);
+                        if chip.clicked() {
                             actions.push(Action::Navigate(View::Artist(artist.name.clone())));
                         }
+                        chip.context_menu(|ui| {
+                            let playlists = app.editable_playlists(&app.current_source().id);
+                            actions.extend(artist_menu(ui, &artist.name, &playlists));
+                        });
                     }
                 });
                 ui.add_space(22.0);
@@ -1652,11 +1851,17 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 (_, Some(tracks)) => {
                     for (i, track) in tracks.iter().enumerate() {
                         let play = || Action::PlayTracks(tracks.clone(), i);
-                        if let Some(a) =
-                            track_row(app, ui, track, "", true, true, &play, RowExtra::Plain)
-                        {
-                            actions.push(a);
-                        }
+                        track_row(
+                            app,
+                            ui,
+                            track,
+                            "",
+                            true,
+                            true,
+                            &play,
+                            RowExtra::Plain,
+                            actions,
+                        );
                     }
                 }
                 (Load::Failed(e), None) => {
@@ -1721,6 +1926,12 @@ fn search_filters(app: &mut App, ui: &mut Ui) {
 
 // --- Now playing ---------------------------------------------------------------------
 
+/// The menu of the playing track.
+fn playing_menu(ui: &mut Ui, app: &App, track: &Track, actions: &mut Vec<Action>) {
+    let play = || Action::Player(Command::Toggle);
+    track_menu(ui, app, track, &play, &RowExtra::Playing, actions);
+}
+
 fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let accent = app.accent;
     let snap = app.snap.clone();
@@ -1759,11 +1970,13 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.multiply_opacity(0.4 + 0.6 * enter);
         widgets::cover(&ui, cover, tex, &track.album, 12.0);
     }
+    ui.interact(slot, ui.id().with("np-cover"), Sense::click())
+        .context_menu(|ui| playing_menu(ui, app, &track, actions));
 
     // Lyrics and details, top right.
     let tools = Rect::from_min_size(
-        pos2(area.right() - 126.0, area.top() - 6.0),
-        vec2(126.0, 38.0),
+        pos2(area.right() - 168.0, area.top() - 6.0),
+        vec2(168.0, 38.0),
     );
     ui.scope_builder(
         UiBuilder::new()
@@ -1778,11 +1991,14 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             {
                 actions.push(Action::ToggleLyrics);
             }
-            if widgets::icon_button(ui, Icon::Radio, 34.0, DIM, "Auto DJ: more like this")
-                .clicked()
+            if widgets::icon_button(ui, Icon::Radio, 34.0, DIM, "Auto DJ: more like this").clicked()
             {
                 actions.push(Action::StartDj(Seed::Track(Box::new(track.clone()))));
             }
+            let playlists = app.editable_playlists(&track.source);
+            actions.extend(playlist_button(ui, 34.0, &playlists, &|| {
+                Pick::Tracks(vec![track.clone()])
+            }));
         },
     );
 
@@ -1862,15 +2078,8 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         if album_label.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if album_label.clicked()
-            && let Some(album) = app
-                .sources
-                .iter()
-                .find(|s| s.id == track.source)
-                .and_then(|s| s.albums.ready())
-                .and_then(|all| all.iter().find(|a| a.id == track.album_id).cloned())
-        {
-            actions.push(Action::Navigate(View::Album(album)));
+        if album_label.clicked() {
+            actions.push(Action::GoToAlbum(track.clone()));
         }
         ui.add_space(24.0);
 
@@ -1981,6 +2190,10 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 if response.clicked() {
                     actions.push(Action::Player(Command::Jump(i)));
                 }
+                let play = || Action::Player(Command::Jump(i));
+                response.context_menu(|ui| {
+                    track_menu(ui, app, &t, &play, &RowExtra::Queue(i), actions)
+                });
             }
         }
     });
@@ -2508,6 +2721,10 @@ fn queue_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 } else if response.clicked() {
                     actions.push(Action::Player(Command::Jump(i)));
                 }
+                let play = || Action::Player(Command::Jump(i));
+                response.context_menu(|ui| {
+                    track_menu(ui, app, track, &play, &RowExtra::Queue(i), actions)
+                });
             }
         });
 }

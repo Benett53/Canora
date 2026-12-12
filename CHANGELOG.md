@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Buttons on track rows: add to queue, and a menu with the same entries as a right click.
+- Menu button on albums and artists.
+- "Add to playlist" button on album pages, in Now playing and in the player bar.
+- Right-click menus for artists, the queue, "Up next", Now playing and the player bar.
+- "Go to album" in the track menu; whole artists can be added to a playlist.
+
 ## 0.3.0
 
 - Playlists: create, rename, delete, reorder by dragging, add tracks, albums or the queue. Local playlists are `.m3u8` files; Subsonic and Jellyfin playlists are kept on the server.

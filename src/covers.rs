@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
-use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
+use egui::{Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbImage};
 
@@ -20,7 +20,11 @@ use crate::source::{Backend, Registry};
 pub const THUMB: u32 = 256;
 pub const LARGE: u32 = 720;
 /// Average brightness a backdrop may have, of 255.
-const ROOM_LIGHT: f32 = 120.0;
+const ROOM_LIGHT: f32 = 110.0;
+/// How much of its colour the cover gives to the backdrop.
+const ROOM_COLOR: f32 = 0.7;
+/// Versions kept of each cover, every one half the size of the one before.
+const LEVELS: usize = 3;
 const WORKERS: usize = 4;
 /// Requests beyond this are dropped (oldest first) during fast scrolling.
 const MAX_QUEUE: usize = 160;
@@ -41,7 +45,8 @@ struct Job {
 
 struct Decoded {
     key: CoverKey,
-    image: Option<ColorImage>,
+    /// The cover and its smaller versions, largest first.
+    image: Option<Vec<ColorImage>>,
     ambience: Option<(ColorImage, Option<Color32>)>,
 }
 
@@ -53,7 +58,38 @@ pub struct Ambience {
 enum Slot {
     Pending,
     Missing,
-    Ready { texture: TextureHandle, used: u64 },
+    Ready {
+        textures: Vec<TextureHandle>,
+        used: u64,
+    },
+}
+
+/// A cover on the GPU, in falling sizes. Drawn from one that is much larger
+/// than its place on screen, it would flicker and look jagged.
+#[derive(Clone, Copy)]
+pub struct Art {
+    sizes: [(u32, TextureId); LEVELS],
+}
+
+impl Art {
+    fn new(textures: &[TextureHandle]) -> Option<Self> {
+        let of = |t: &TextureHandle| (t.size()[0] as u32, t.id());
+        let mut sizes = [of(textures.last()?); LEVELS];
+        for (slot, texture) in sizes.iter_mut().zip(textures) {
+            *slot = of(texture);
+        }
+        Some(Self { sizes })
+    }
+
+    /// The smallest version that still has `pixels` across.
+    pub fn at(&self, pixels: f32) -> TextureId {
+        self.sizes
+            .iter()
+            .rev()
+            .find(|(size, _)| *size as f32 >= pixels)
+            .unwrap_or(&self.sizes[0])
+            .1
+    }
 }
 
 type Queue = Arc<(Mutex<VecDeque<Job>>, Condvar)>;
@@ -112,12 +148,7 @@ impl Covers {
     }
 
     /// The texture for a cover, requesting it if needed.
-    pub fn get(
-        &mut self,
-        source: &str,
-        cover: Option<&str>,
-        large: bool,
-    ) -> Option<egui::TextureId> {
+    pub fn get(&mut self, source: &str, cover: Option<&str>, large: bool) -> Option<Art> {
         let cover = cover?;
         let key = CoverKey {
             source: source.to_string(),
@@ -125,9 +156,9 @@ impl Covers {
             large,
         };
         match self.slots.get_mut(&key) {
-            Some(Slot::Ready { texture, used }) => {
+            Some(Slot::Ready { textures, used }) => {
                 *used = self.frame;
-                return Some(texture.id());
+                return Art::new(textures);
             }
             Some(_) => return None,
             None => {}
@@ -163,18 +194,17 @@ impl Covers {
     /// Upload finished covers. Call once per frame before drawing.
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
-        let options = TextureOptions {
-            mipmap_mode: Some(egui::TextureFilter::Linear),
-            ..TextureOptions::LINEAR
-        };
         while let Ok(done) = self.rx.try_recv() {
             if !self.slots.contains_key(&done.key) {
                 continue;
             }
             let name = format!("cover:{}:{}", done.key.source, done.key.cover);
             let slot = match done.image {
-                Some(image) => Slot::Ready {
-                    texture: ctx.load_texture(name.clone(), image, options),
+                Some(levels) => Slot::Ready {
+                    textures: levels
+                        .into_iter()
+                        .map(|image| ctx.load_texture(&name, image, TextureOptions::LINEAR))
+                        .collect(),
                     used: self.frame,
                 },
                 None => Slot::Missing,
@@ -244,10 +274,21 @@ fn work(job: Job) -> Decoded {
         _ => None,
     };
     Decoded {
-        image: image.map(|rgb| to_color_image(&rgb)),
+        image: image.map(levels),
         ambience,
         key: job.key,
     }
+}
+
+/// The picture and its smaller versions.
+fn levels(mut rgb: RgbImage) -> Vec<ColorImage> {
+    let mut all = vec![to_color_image(&rgb)];
+    while all.len() < LEVELS {
+        let half = (rgb.width() / 2).max(1);
+        rgb = image::imageops::resize(&rgb, half, half, FilterType::CatmullRom);
+        all.push(to_color_image(&rgb));
+    }
+    all
 }
 
 fn disk_path(source: &str, cover: &str, size: u32) -> PathBuf {
@@ -308,16 +349,18 @@ fn to_color_image(rgb: &RgbImage) -> ColorImage {
 
 fn backdrop(rgb: &RgbImage) -> ColorImage {
     let small = image::imageops::resize(rgb, 40, 40, FilterType::Triangle);
-    let mut blurred = image::imageops::fast_blur(&small, 3.5);
+    let mut blurred = image::imageops::fast_blur(&small, 5.0);
     // Text sits on it: a white cover must not make a white room.
     let sum: f32 = blurred
         .pixels()
         .map(|p| 0.3 * p[0] as f32 + 0.59 * p[1] as f32 + 0.11 * p[2] as f32)
         .sum();
     let mean = sum / (40.0 * 40.0);
-    if mean > ROOM_LIGHT {
-        for v in blurred.iter_mut() {
-            *v = (*v as f32 * ROOM_LIGHT / mean) as u8;
+    let dim = (ROOM_LIGHT / mean.max(1.0)).min(1.0);
+    for p in blurred.pixels_mut() {
+        let gray = 0.3 * p[0] as f32 + 0.59 * p[1] as f32 + 0.11 * p[2] as f32;
+        for v in p.0.iter_mut() {
+            *v = ((gray + (*v as f32 - gray) * ROOM_COLOR) * dim).clamp(0.0, 255.0) as u8;
         }
     }
     to_color_image(&blurred)
@@ -389,7 +432,7 @@ pub fn accent(rgb: &RgbImage) -> Option<Color32> {
         return None;
     }
     let (h, s, _) = rgb_to_hsl(best.1 / best.0, best.2 / best.0, best.3 / best.0);
-    let (r, g, b) = hsl_to_rgb(h, s.clamp(0.45, 0.8), 0.66);
+    let (r, g, b) = hsl_to_rgb(h, s.clamp(0.4, 0.62), 0.69);
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Some(Color32::from_rgb(c(r), c(g), c(b)))
 }
@@ -405,6 +448,22 @@ mod tests {
             let (r2, g2, b2) = hsl_to_rgb(h, s, l);
             assert!((r - r2).abs() < 1e-4 && (g - g2).abs() < 1e-4 && (b - b2).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn small_places_get_a_small_version() {
+        let ctx = egui::Context::default();
+        let textures: Vec<TextureHandle> = levels(RgbImage::new(THUMB, THUMB))
+            .into_iter()
+            .map(|image| ctx.load_texture("t", image, TextureOptions::LINEAR))
+            .collect();
+        let widths: Vec<usize> = textures.iter().map(|t| t.size()[0]).collect();
+        assert_eq!(widths, [256, 128, 64]);
+        let art = Art::new(&textures).unwrap();
+        assert_eq!(art.at(34.0), textures[2].id());
+        assert_eq!(art.at(76.0), textures[1].id());
+        assert_eq!(art.at(153.0), textures[0].id());
+        assert_eq!(art.at(400.0), textures[0].id());
     }
 
     #[test]

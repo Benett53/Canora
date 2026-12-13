@@ -32,7 +32,7 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .exact_size(BAR)
         .resizable(false)
         .show_separator_line(false)
-        .frame(egui::Frame::NONE.fill(theme::black(120)))
+        .frame(egui::Frame::NONE.fill(theme::black(84)))
         .show(ui, |ui| player_bar(app, ui, actions));
 
     egui::Panel::left("sidebar")
@@ -41,7 +41,7 @@ pub fn frame(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
-                .fill(theme::black(64))
+                .fill(theme::black(44))
                 .inner_margin(egui::Margin {
                     left: 14,
                     right: 14,
@@ -250,9 +250,9 @@ fn backdrop(app: &mut App, ui: &Ui) {
         app.backdrop_prev = None;
     }
     let target = if app.view == View::NowPlaying {
-        150.0
+        140.0
     } else {
-        92.0
+        78.0
     };
     let strength = widgets::follow(&ctx, egui::Id::new("backdrop-strength"), target, 5.0);
     let aspect = screen.width() / screen.height().max(1.0);
@@ -300,12 +300,29 @@ fn backdrop(app: &mut App, ui: &Ui) {
 
 // --- Sidebar -----------------------------------------------------------------
 
+/// From the sidebar's edge to its icons, which the rest lines up with.
+const EDGE: f32 = 13.0;
+
+/// Small text in line with the icons.
+fn caption(ui: &mut Ui, text: &str) {
+    let job = theme::caps_job(text, 10.5, FAINT);
+    indented(ui, job);
+}
+
+fn indented(ui: &mut Ui, job: egui::text::LayoutJob) {
+    let galley = ui.painter().layout_job(job);
+    let size = galley.size() + vec2(EDGE, 0.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .galley(rect.min + vec2(EDGE, 0.0), galley, FAINT);
+}
+
 fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let accent = app.accent;
     ui.spacing_mut().item_spacing.y = 4.0;
     // Wordmark.
     ui.horizontal(|ui| {
-        ui.add_space(6.0);
+        ui.add_space(EDGE);
         let galley = ui
             .painter()
             .layout_no_wrap("Canora".into(), theme::serif(30.0), TEXT);
@@ -320,7 +337,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let frame = egui::Frame::NONE
         .fill(theme::white(if app.view == View::Search { 16 } else { 10 }))
         .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(10, 4));
+        .inner_margin(egui::Margin::symmetric(EDGE as i8, 4));
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -388,7 +405,7 @@ fn navigation(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     ui.add_space(14.0);
 
-    widgets::caps(ui, "Library", FAINT);
+    caption(ui, "Library");
     ui.add_space(4.0);
     let source = app.current_source();
     let album_count = source.albums.ready().map(|a| a.len().to_string());
@@ -477,6 +494,7 @@ fn navigation(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         _ => None,
     };
     ui.horizontal(|ui| {
+        ui.add_space(EDGE);
         widgets::caps(ui, "Playlists", FAINT);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.0);
@@ -531,10 +549,10 @@ fn navigation(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         Some(list) if list.is_empty() && !app.smart.is_empty() => {}
         Some(list) if list.is_empty() => {
             ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new("None yet")
-                    .font(theme::sans(12.5))
-                    .color(FAINT),
+            let width = ui.available_width();
+            indented(
+                ui,
+                theme::line_job("None yet", theme::sans(12.5), FAINT, width),
             );
             ui.add_space(4.0);
         }
@@ -591,7 +609,7 @@ fn navigation(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
     }
     ui.add_space(14.0);
-    widgets::caps(ui, "Sources", FAINT);
+    caption(ui, "Sources");
     ui.add_space(4.0);
     for (i, source) in app.sources.iter().enumerate() {
         let icon = match source.kind {
@@ -642,7 +660,7 @@ fn player_bar(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 
     // Left: what is playing.
     let left = Rect::from_min_max(
-        full.min + vec2(20.0, 0.0),
+        full.min + vec2(14.0, 0.0),
         pos2(full.left() + 330.0, full.bottom()),
     );
     if let Some(track) = &track {
@@ -941,7 +959,7 @@ pub(super) fn header(
                 _ => 260.0,
             };
             let width = (ui.available_width() - beside).max(200.0);
-            let galley = theme::heading(ui.painter(), title, 40.0, width);
+            let galley = theme::heading(ui.painter(), title, 36.0, width);
             let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
             ui.painter().galley(rect.min, galley, TEXT);
             if !detail.is_empty() {
@@ -1013,7 +1031,7 @@ pub(super) fn source_status(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) -
                     ui,
                     "Try again",
                     Some(Icon::Refresh),
-                    PillStyle::Outline,
+                    PillStyle::Soft,
                     app.accent,
                 )
                 .clicked()
@@ -1443,7 +1461,7 @@ fn album_page(app: &mut App, ui: &mut Ui, album: &Album, actions: &mut Vec<Actio
                             ui,
                             "Shuffle",
                             Some(Icon::Shuffle),
-                            PillStyle::Outline,
+                            PillStyle::Soft,
                             accent,
                         )
                         .clicked()
@@ -1647,7 +1665,11 @@ pub(super) fn track_row(
     } else {
         42.0
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    // The cover lines up with the page, the highlight reaches beyond it.
+    let outside = show_album && !matches!(extra, RowExtra::Playlist(..));
+    let rect = rect.expand2(vec2(if outside { 12.0 } else { 0.0 }, 0.0));
+    let response = ui.interact(rect, response.id.with("row"), Sense::click());
     let selecting = app.selection.active(row.list);
     let modifiers = ui.input(|i| i.modifiers);
     if response.clicked() {
@@ -1777,7 +1799,7 @@ pub(super) fn track_row(
         }
         if track.duration > 0.0 {
             painter.text(
-                pos2(rect.right() - 14.0, rect.center().y),
+                pos2(rect.right() - 12.0, rect.center().y),
                 Align2::RIGHT_CENTER,
                 format_time(track.duration),
                 theme::mono(12.0),
@@ -2004,18 +2026,19 @@ fn profile(
     }
     let hovered = linked && pane.contains_pointer();
     let hover = widgets::anim(ui.ctx(), pane.id.with("hover"), hovered, 0.2);
-    glass::pane(ui, rect, 22.0, Tone { hover, tint: 0.55 });
+    let tone = Tone {
+        hover,
+        tint: 0.3,
+        clear: true,
+    };
+    glass::pane(ui, rect, 18.0, tone);
     let round = Rect::from_min_size(rect.min + Vec2::splat(PAD), Vec2::splat(portrait));
-    widgets::shadow(ui.painter(), round, portrait / 2.0, 110);
     let cover = albums.iter().find_map(|a| a.cover.as_deref());
     let tex = app
         .covers
         .get(&source, cover, true)
         .or_else(|| app.covers.get(&source, cover, false));
     widgets::cover(ui, round, tex, name, portrait / 2.0);
-    let rim = egui::Stroke::new(1.5, theme::white(46 + (50.0 * hover) as u8));
-    ui.painter()
-        .circle_stroke(round.center(), portrait / 2.0, rim);
 
     // Name, numbers and buttons, centred next to the portrait.
     let x = round.right() + 24.0;
@@ -2089,10 +2112,10 @@ fn profile(
         actions.push(Action::PlayArtist(name.to_string(), Intent::Play));
     }
     // What does not fit is still in the menu.
-    if text_w > 300.0 && button("Shuffle", Icon::Shuffle, PillStyle::Outline) {
+    if text_w > 300.0 && button("Shuffle", Icon::Shuffle, PillStyle::Soft) {
         actions.push(Action::PlayArtist(name.to_string(), Intent::Shuffle));
     }
-    if text_w > 425.0 && button("Artist mix", Icon::Radio, PillStyle::Outline) {
+    if text_w > 425.0 && button("Artist mix", Icon::Radio, PillStyle::Soft) {
         actions.push(Action::StartDj(Seed::Artist(name.to_string())));
     }
     if heart_button(&mut row, 34.0, on, accent).clicked() {
@@ -2120,9 +2143,9 @@ fn profile(
         let radius = if matches!(item.to, View::Artist(_)) {
             ITEM / 2.0
         } else {
-            9.0
+            7.0
         };
-        widgets::shadow(ui.painter(), at, radius, (70.0 + 60.0 * lit) as u8);
+        widgets::shadow(ui.painter(), at, radius, (90.0 * lit) as u8);
         let tex = app.covers.get(&source, item.cover.as_deref(), false);
         widgets::cover(ui, at, tex, &item.title, radius);
         let color = theme::white(165 + (70.0 * lit) as u8);
@@ -2225,8 +2248,9 @@ fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>
         let (cols, size, gap) = cards::columns(ui.available_width(), false);
         for row in albums.chunks(cols) {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for album in row {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (i, album) in row.iter().enumerate() {
+                    ui.add_space(cards::before(i, size, gap));
                     actions.extend(album_card(
                         ui,
                         &mut app.covers,
@@ -2270,8 +2294,7 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             );
             return;
         }
-        widgets::caps(ui, "Browse by genre", FAINT);
-        ui.add_space(8.0);
+        super::home::section_title(ui, "Browse by genre", ui.available_width(), |_| {});
         egui::ScrollArea::vertical()
             .id_salt("genres")
             .auto_shrink([false, false])
@@ -2422,6 +2445,7 @@ fn found_artists(
         ui,
         if meant { MORE_ARTISTS } else { ARTISTS },
         rest.len(),
+        cards::TILE,
         &mut |app, ui, i, size, actions| {
             let artist = &rest[i];
             let portrait = Portrait {
@@ -2712,13 +2736,15 @@ fn now_playing(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.add_space(24.0);
 
         let (bar_rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
-        let bar_rect = bar_rect.shrink2(vec2(50.0, 0.0));
+        let bar_rect = bar_rect.shrink2(vec2(37.0, 0.0));
         seek_bar(app, ui, bar_rect, 5.0, actions);
         ui.add_space(18.0);
 
         ui.horizontal(|ui| {
-            ui.add_space(((width - 320.0) / 2.0).max(0.0));
+            // As high as the largest button, so that all share one centre line.
+            ui.set_min_height(62.0);
             ui.spacing_mut().item_spacing.x = 16.0;
+            ui.add_space(((width - 290.0) / 2.0).max(0.0));
             if widgets::toggle_icon(ui, Icon::Shuffle, 38.0, snap.shuffle, accent, "Shuffle")
                 .clicked()
             {

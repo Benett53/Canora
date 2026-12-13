@@ -10,7 +10,7 @@ use super::widgets;
 use crate::config::Look;
 
 /// Between tiles, in both directions, on every page.
-pub const GAP: f32 = 18.0;
+pub const GAP: f32 = 16.0;
 /// Smallest width of a tile.
 pub const TILE: f32 = 172.0;
 const SMALL_GAP: f32 = 14.0;
@@ -56,13 +56,33 @@ impl Hit {
 
 type Art<'a> = &'a mut dyn FnMut(&Ui, Rect, f32);
 
-/// Height of a tile of this width: the picture and two lines of text, three
-/// on a large one.
+/// Lines of text below the picture. A narrow tile needs one more.
+fn text_lines(width: f32, small: bool) -> usize {
+    if small || width > 260.0 { 2 } else { 3 }
+}
+
+/// Height of a tile of this width.
 pub fn tile_height(width: f32, small: bool) -> f32 {
     if small {
         width + 8.0 + 34.0
     } else {
-        width - PAD + 10.0 + 56.0 + PAD
+        let text = if text_lines(width, small) == 2 {
+            40.0
+        } else {
+            56.0
+        };
+        width - PAD + 10.0 + text + PAD
+    }
+}
+
+/// Room before item `i` of a row. It differs by a pixel here and there, so
+/// that every item starts on a whole one and keeps its edges sharp.
+pub fn before(i: usize, cell: f32, gap: f32) -> f32 {
+    let start = |i: usize| ((cell + gap) * i as f32).round();
+    if i == 0 {
+        0.0
+    } else {
+        start(i) - start(i - 1) - cell
     }
 }
 
@@ -107,7 +127,7 @@ pub fn tile(
     let radius = if face.round {
         (side / 2.0).min(255.0)
     } else {
-        9.0
+        7.0
     };
     let selected = face.selected == Some(true);
     if small {
@@ -120,7 +140,12 @@ pub fn tile(
         } else {
             0.0
         };
-        glass::pane(ui, rect.translate(up), 18.0, Tone { hover: lift, tint });
+        let tone = Tone {
+            hover: lift,
+            tint,
+            clear: false,
+        };
+        glass::pane(ui, rect.translate(up), 14.0, tone);
     }
     let picture = still.translate(up);
     art(ui, picture, radius);
@@ -185,7 +210,7 @@ pub fn tile(
     };
     let dim = if small { DIM } else { soft() };
     let painter = ui.painter();
-    let text_w = side - if small { 0.0 } else { 4.0 };
+    let text_w = side;
     let lines = |text: &str, font: &egui::FontId, color, rows| {
         let mut job = theme::block_job(text, font.clone(), color, text_w, rows);
         if face.round {
@@ -193,11 +218,12 @@ pub fn tile(
         }
         painter.layout_job(job)
     };
-    // Three lines in all: what a long title takes, the rest goes without.
-    let rows = if small { 1 } else { 2 };
+    // What a long title takes, the rest goes without.
+    let all = text_lines(width, small);
+    let rows = all - 1;
     let title = lines(face.title, &title_font, title_color, rows);
-    let left = if small { 1 } else { 3 - title.rows.len() };
     let both = format!("{} · {}", face.sub, face.extra);
+    let left = all - title.rows.len();
     let joined = (!face.extra.is_empty())
         .then(|| lines(&both, &sub_font, dim, 1))
         .filter(|g| !g.elided);
@@ -211,7 +237,7 @@ pub fn tile(
     let x = if face.round {
         picture.center().x
     } else {
-        picture.left() + if small { 0.0 } else { 2.0 }
+        picture.left()
     };
     let y = picture.bottom() + if small { 8.0 } else { 10.0 };
     let sub_y = y + title.size().y + 1.0;
@@ -300,6 +326,8 @@ pub fn line(
     if !ui.is_rect_visible(rect) {
         return None;
     }
+    // The cover lines up with the page, the highlight reaches beyond it.
+    let rect = rect.expand2(vec2(10.0, 0.0));
     let more_id = open.id.with("more");
     let hovered = open.contains_pointer()
         || widgets::menu_open(&open)
@@ -307,7 +335,10 @@ pub fn line(
     let hover = widgets::anim(ui.ctx(), open.id.with("hover"), hovered, 0.14);
     if hover > 0.0 {
         let row = rect.shrink2(vec2(0.0, 1.0));
-        let tone = Tone::default();
+        let tone = Tone {
+            hover,
+            ..Default::default()
+        };
         ui.scope(|ui| {
             ui.multiply_opacity(hover);
             glass::pane(ui, row, 12.0, tone);
@@ -407,10 +438,31 @@ pub fn columns(width: f32, small: bool) -> (usize, f32, f32) {
     if small {
         split(width, SMALL, SMALL_GAP)
     } else {
-        // Two smaller ones rather than a single huge one.
-        let half = (width - GAP) / 2.0;
-        let least = if half >= 128.0 { TILE.min(half) } else { TILE };
-        split(width, least, GAP)
+        columns_of(width, TILE)
+    }
+}
+
+/// [`split`] for tiles of at least `least`, but two smaller ones rather than
+/// a single huge one.
+pub fn columns_of(width: f32, least: f32) -> (usize, f32, f32) {
+    let half = (width - GAP) / 2.0;
+    let least = if half >= 128.0 {
+        least.min(half)
+    } else {
+        least
+    };
+    split(width, least, GAP)
+}
+
+/// [`columns_of`] for `count` cards: nearly a full row grows to fill it.
+pub fn fill(width: f32, count: usize, least: f32) -> (usize, f32, f32) {
+    let (cols, size, gap) = columns_of(width, least);
+    let n = count.max(1) as f32;
+    let full = ((width + GAP) / n - GAP).floor();
+    if count < cols && full <= size * 1.4 {
+        (cols, full, (width - full * n) / (n - 1.0).max(1.0))
+    } else {
+        (cols, size, gap)
     }
 }
 
@@ -427,6 +479,31 @@ pub fn scroll(ui: &mut Ui, salt: &str, body: impl FnOnce(&mut Ui)) {
                         ui.set_width(ui.available_width());
                         ui.add_space(4.0);
                         body(ui);
+                    });
+            });
+    });
+}
+
+/// A scrolled list of rows, with room beside them for their highlight.
+pub fn rows(
+    ui: &mut Ui,
+    salt: &str,
+    height: f32,
+    count: usize,
+    mut draw: impl FnMut(&mut Ui, usize),
+) {
+    wide(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .auto_shrink([false, false])
+            .show_rows(ui, height, count, |ui, range| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(BLEED as i8, 0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        for i in range {
+                            draw(ui, i);
+                        }
                     });
             });
     });
@@ -450,8 +527,9 @@ pub fn grid(
     let height = tile_height(size, small);
     let rows = count.div_ceil(cols);
     stack(ui, salt, height + below, rows, |ui, row| {
-        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().item_spacing.x = 0.0;
         for i in row * cols..((row + 1) * cols).min(count) {
+            ui.add_space(before(i - row * cols, size, gap));
             draw(ui, i, size);
         }
     });

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1
+
+- Calmer look: tiles and rows are even surfaces that light up under the pointer, only the large pane of a page is glass. Backdrop and accent colours are less saturated.
+- Covers are drawn from a version that fits their size; small ones no longer look jagged.
+- Covers, text and headings share the same edges and gaps on every page. Cards on Home and Auto DJ fill the row.
+- Daily mixes show one cover instead of four.
+- Fixed: searching for an artist could show a collaboration as the profile instead of the artist.
+- Fixed: the buttons on the Now playing page were not on one line.
+
 ## 0.5.0
 
 - Search shows the matching artist as a profile with portrait, numbers, albums and buttons; further artists as tiles. Artist pages use the same profile, with related artists.

@@ -1,13 +1,13 @@
 //! Glass: panes that bend the light of the room behind them.
 //!
 //! The room is a blurred cover already, so a pane needs no blur of its own.
-//! It shows the same picture again, brighter and slightly magnified, with a
-//! sheen at the top, a lit rim and a glow under the pointer.
+//! The large one of a page shows the same picture again, brighter and slightly
+//! magnified. All others are an even tint that lights up under the pointer.
 
 use std::f32::consts::FRAC_PI_2;
 
 use egui::epaint::{Mesh, PathShape, PathStroke, Vertex, WHITE_UV};
-use egui::{Color32, Id, Painter, Pos2, Rect, TextureId, Ui, Vec2, pos2, vec2};
+use egui::{Color32, Id, Pos2, Rect, TextureId, Ui, Vec2, pos2, vec2};
 
 use super::{theme, widgets};
 
@@ -37,13 +37,16 @@ pub fn set_room(ctx: &egui::Context, room: Room) {
     ctx.data_mut(|d| d.insert_temp(room_id(), room));
 }
 
-/// How a pane looks.
+/// How a pane looks. At rest it is an even, frameless surface, so that many
+/// of them side by side stay calm; light and rim come with the pointer.
 #[derive(Clone, Copy, Default)]
 pub struct Tone {
-    /// 0 to 1: raised and brighter under the pointer.
+    /// 0 to 1: lit by the pointer.
     pub hover: f32,
     /// 0 to 1: how much of the accent colour is in the glass.
     pub tint: f32,
+    /// The one large pane of a page: shows the room and keeps its rim.
+    pub clear: bool,
 }
 
 pub fn pane(ui: &Ui, rect: Rect, radius: f32, tone: Tone) {
@@ -53,55 +56,57 @@ pub fn pane(ui: &Ui, rect: Rect, radius: f32, tone: Tone) {
     let Some(room) = ui.data(|d| d.get_temp::<Room>(room_id())) else {
         return;
     };
+    let painter = ui.painter();
+    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let tint = room.accent.gamma_multiply(0.17 * tone.tint);
+    if !tone.clear {
+        let white = theme::white((11.0 + 5.0 * tone.hover) as u8);
+        let corners = egui::CornerRadius::same(radius as u8);
+        painter.rect_filled(rect, corners, add(tint, white));
+        if tone.hover <= 0.0 {
+            return;
+        }
+    }
     let pointer = if widgets::calm() {
         None
     } else {
         ui.ctx()
             .pointer_hover_pos()
-            .filter(|p| rect.expand(150.0).contains(*p) && ui.clip_rect().contains(*p))
+            .filter(|p| rect.expand(60.0).contains(*p) && ui.clip_rect().contains(*p))
     };
-    let painter = ui.painter();
-    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
-    drop_shadow(painter, rect, radius, tone.hover);
-
     let surface = Surface::new(rect, radius);
-    // The room, seen through the pane.
-    let depth = ((rect.center().y - room.screen.top()) / room.screen.height()).clamp(0.0, 1.0);
-    let light = room.strength * (1.12 + 0.16 * tone.hover) * (1.0 - 0.42 * depth);
-    for (texture, alpha) in &room.layers {
-        let gray = Color32::from_gray(light.clamp(0.0, 190.0) as u8).gamma_multiply(*alpha);
-        painter.add(surface.mesh(*texture, |p| {
-            let seen = rect.center() + (p - rect.center()) * 0.8;
-            let x = (seen.x - room.screen.left()) / room.screen.width().max(1.0);
-            let y = (seen.y - room.screen.top()) / room.screen.height().max(1.0);
-            let uv = pos2(
-                egui::lerp(room.uv.x_range(), x),
-                egui::lerp(room.uv.y_range(), y),
-            );
-            (uv, gray)
-        }));
+    if tone.clear {
+        // The room, seen through the pane a little larger and brighter.
+        let light = (room.strength * 1.15).clamp(0.0, 190.0) as u8;
+        for (texture, alpha) in &room.layers {
+            let gray = Color32::from_gray(light).gamma_multiply(*alpha);
+            painter.add(surface.mesh(*texture, |p| {
+                let seen = rect.center() + (p - rect.center()) * 0.8;
+                let x = (seen.x - room.screen.left()) / room.screen.width().max(1.0);
+                let y = (seen.y - room.screen.top()) / room.screen.height().max(1.0);
+                let uv = pos2(
+                    egui::lerp(room.uv.x_range(), x),
+                    egui::lerp(room.uv.y_range(), y),
+                );
+                (uv, gray)
+            }));
+        }
     }
-    // Colour and light on its surface.
-    let accent = room.accent;
-    let bare = if room.layers.is_empty() { 1.0 } else { 0.0 };
+    let shine = |p: Pos2, reach: f32| pointer.map_or(0.0, |at| falloff(at, p, reach) * tone.hover);
     painter.add(surface.mesh(TextureId::default(), |p| {
-        let v = (p.y - rect.top()) / rect.height().max(1.0);
-        let u = (p.x - rect.left()) / rect.width().max(1.0);
-        let sheen = 20.0 * (1.0 - v).powi(3) + 7.0 * v.powi(4);
-        let glow = pointer.map_or(0.0, |at| 20.0 * falloff(at, p, 130.0));
-        let white = 9.0 + 5.0 * bare + sheen + glow + 7.0 * tone.hover;
-        let tint = tone.tint * (0.34 - 0.16 * u) + bare * (0.1 - 0.05 * v);
-        let color = accent.gamma_multiply(tint);
-        (WHITE_UV, add(color, theme::white(white as u8)))
+        let (base, color) = if tone.clear {
+            (9.0 + 3.0 * tone.hover, tint)
+        } else {
+            (0.0, Color32::TRANSPARENT)
+        };
+        let white = theme::white((base + 14.0 * shine(p, 130.0)) as u8);
+        (WHITE_UV, add(color, white))
     }));
-    // The rim catches light at the top left and a little at the bottom right.
+    let rest = if tone.clear { 20.0 } else { 0.0 };
     let hover = tone.hover;
     let stroke = PathStroke::new_uv(1.0, move |_, p| {
-        let v = ((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
-        let u = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        let edge = 80.0 * (1.0 - v).powi(2) * (1.0 - 0.55 * u) + 34.0 * v.powi(3) * u;
-        let glow = pointer.map_or(0.0, |at| 110.0 * falloff(at, p, 90.0));
-        theme::white((22.0 + edge + glow + 16.0 * hover).min(220.0) as u8)
+        let glow = pointer.map_or(0.0, |at| 70.0 * falloff(at, p, 110.0));
+        theme::white((rest + (14.0 + glow) * hover) as u8)
     });
     painter.add(PathShape {
         points: outline(rect.shrink(0.5), radius - 0.5),
@@ -117,17 +122,6 @@ pub fn gradient(rect: Rect, radius: f32, color: impl Fn(f32, f32) -> Color32) ->
         let at = (p - rect.min) / rect.size().max(Vec2::splat(1.0));
         (WHITE_UV, color(at.x, at.y))
     })
-}
-
-/// A soft shadow that grows as the pane rises.
-fn drop_shadow(painter: &Painter, rect: Rect, radius: f32, hover: f32) {
-    let shadow = egui::epaint::Shadow {
-        offset: [0, 6],
-        blur: 22,
-        spread: 0,
-        color: theme::black((46.0 + 50.0 * hover) as u8),
-    };
-    painter.add(shadow.as_shape(rect, egui::CornerRadius::same(radius as u8)));
 }
 
 /// Sum of two premultiplied colours.

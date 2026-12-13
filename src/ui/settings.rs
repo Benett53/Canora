@@ -15,13 +15,12 @@ use crate::{secrets, update};
 
 fn card(ui: &mut Ui, title: &str, detail: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
-        .fill(theme::white(6))
-        .stroke(egui::Stroke::new(1.0, theme::white(12)))
+        .fill(theme::white(9))
         .corner_radius(14)
         .inner_margin(egui::Margin::symmetric(22, 18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).font(theme::serif(24.0)).color(TEXT));
+            ui.label(RichText::new(title).font(theme::medium(18.0)).color(TEXT));
             if !detail.is_empty() {
                 ui.label(RichText::new(detail).font(theme::sans(12.5)).color(DIM));
             }
@@ -55,7 +54,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let accent = app.accent;
     ui.label(
         RichText::new("Settings")
-            .font(theme::serif(40.0))
+            .font(theme::serif(36.0))
             .color(TEXT),
     );
     ui.add_space(18.0);
@@ -106,12 +105,13 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    ui.set_min_height(38.0);
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut app.folder_input)
                             .hint_text("/path/to/music")
                             .font(theme::mono(12.5))
                             .desired_width(ui.available_width() - 250.0)
-                            .margin(egui::Margin::symmetric(10, 7)),
+                            .margin(egui::Margin::symmetric(12, 10)),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (widgets::pill(ui, "Add", Some(Icon::Plus), PillStyle::Ghost, accent).clicked() || enter)
@@ -124,7 +124,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     }
                 });
                 ui.add_space(6.0);
-                if scanning.is_none() && widgets::pill(ui, "Rescan", Some(Icon::Refresh), PillStyle::Outline, accent).clicked() {
+                if scanning.is_none() && widgets::pill(ui, "Rescan", Some(Icon::Refresh), PillStyle::Ghost, accent).clicked() {
                     rescan = true;
                 }
             });

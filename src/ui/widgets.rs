@@ -3,13 +3,13 @@
 
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
-    Align2, Color32, CornerRadius, Id, Painter, Rect, Response, Sense, Stroke, TextureId, Ui, Vec2,
-    pos2, vec2,
+    Align2, Color32, CornerRadius, Id, Painter, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 
 use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
 use crate::config::fnv;
+use crate::covers::Art;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -205,7 +205,7 @@ pub fn play_button(ui: &mut Ui, playing: bool, size: f32, accent: Color32) -> Re
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PillStyle {
     Primary,
-    Outline,
+    Soft,
     Ghost,
 }
 
@@ -239,11 +239,7 @@ pub fn pill(
                 Stroke::NONE,
                 theme::on(accent),
             ),
-            PillStyle::Outline => (
-                theme::hover().gamma_multiply(hover),
-                Stroke::new(1.0, theme::white(60 + (40.0 * hover) as u8)),
-                TEXT,
-            ),
+            PillStyle::Soft => (theme::white(20 + (14.0 * hover) as u8), Stroke::NONE, TEXT),
             PillStyle::Ghost => (
                 theme::mix(theme::surface(), theme::hover(), hover),
                 Stroke::NONE,
@@ -289,19 +285,11 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Respon
         let ctx = ui.ctx();
         let on = anim(ctx, response.id.with("on"), selected, 0.2);
         let hover = anim(ctx, response.id.with("hover"), response.hovered(), 0.14);
-        let idle_fill = theme::hover().gamma_multiply(hover);
+        let idle_fill = theme::white(12 + (10.0 * hover) as u8);
         let fill = theme::mix(idle_fill, accent.gamma_multiply(0.22), on);
         let idle_text = theme::mix(DIM, TEXT, hover);
         let color = theme::mix(idle_text, theme::mix(accent, Color32::WHITE, 0.35), on);
         ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
-        if on < 1.0 {
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(14),
-                Stroke::new(1.0, theme::white(22).gamma_multiply(1.0 - on)),
-                egui::StrokeKind::Inside,
-            );
-        }
         ui.painter().galley(
             pos2(rect.left() + 11.0, rect.center().y - galley.size().y / 2.0),
             galley,
@@ -398,11 +386,6 @@ pub fn nav_item(
         let glide = Rect::from_min_size(pos2(rect.left(), y), rect.size());
         let painter = ui.painter();
         painter.rect_filled(glide, CornerRadius::same(8), theme::white(14));
-        painter.rect_filled(
-            Rect::from_min_size(pos2(glide.left(), glide.top() + 9.0), vec2(3.0, 16.0)),
-            CornerRadius::same(2),
-            accent,
-        );
     }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -481,16 +464,17 @@ pub fn playing_bars(ui: &Ui, rect: Rect, color: Color32, playing: bool) {
 
 /// A square cover with rounded corners, or a generated placeholder. A cover
 /// that arrives while it is on screen fades in over the placeholder.
-pub fn cover(ui: &Ui, rect: Rect, texture: Option<TextureId>, seed: &str, radius: f32) {
+pub fn cover(ui: &Ui, rect: Rect, art: Option<Art>, seed: &str, radius: f32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
     let key = Id::new(("cover-in", seed, rect.width() as i32));
-    let shown = anim(ui.ctx(), key, texture.is_some(), 0.35);
+    let shown = anim(ui.ctx(), key, art.is_some(), 0.35);
     if shown < 1.0 {
         placeholder(ui.painter(), rect, seed, radius);
     }
-    if let Some(id) = texture {
+    if let Some(art) = art {
+        let id = art.at(rect.width() * ui.ctx().pixels_per_point());
         egui::Image::new((id, rect.size()))
             .corner_radius(CornerRadius::same(radius as u8))
             .tint(Color32::WHITE.gamma_multiply(shown))

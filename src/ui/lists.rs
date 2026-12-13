@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use egui::{Align, CornerRadius, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
 
-use super::cards;
+use super::cards::{self, GAP};
+use super::home::{SECTION, section_title};
 use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
 use super::views::{self, Row, RowExtra};
@@ -135,7 +136,7 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     ui,
                     "Try again",
                     Some(Icon::Refresh),
-                    PillStyle::Outline,
+                    PillStyle::Soft,
                     accent,
                 )
                 .clicked()
@@ -227,27 +228,21 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         });
         return;
     }
-    egui::ScrollArea::vertical()
-        .id_salt("songs")
-        .auto_shrink([false, false])
-        .show_rows(ui, ROW, order.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for i in range {
-                let track = &songs[order[i] as usize];
-                views::track_row(
-                    app,
-                    ui,
-                    track,
-                    "",
-                    true,
-                    true,
-                    &|| play(i),
-                    RowExtra::Plain,
-                    row(i),
-                    actions,
-                );
-            }
-        });
+    cards::rows(ui, "songs", ROW, order.len(), |ui, i| {
+        let track = &songs[order[i] as usize];
+        views::track_row(
+            app,
+            ui,
+            track,
+            "",
+            true,
+            true,
+            &|| play(i),
+            RowExtra::Plain,
+            row(i),
+            actions,
+        );
+    });
 }
 
 // --- Playlist ------------------------------------------------------------------------
@@ -325,14 +320,8 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
                 {
                     actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Play));
                 }
-                if widgets::pill(
-                    ui,
-                    "Shuffle",
-                    Some(Icon::Shuffle),
-                    PillStyle::Outline,
-                    accent,
-                )
-                .clicked()
+                if widgets::pill(ui, "Shuffle", Some(Icon::Shuffle), PillStyle::Soft, accent)
+                    .clicked()
                 {
                     actions.push(Action::PlayPlaylist(playlist.clone(), Intent::Shuffle));
                 }
@@ -517,9 +506,12 @@ pub(super) fn mosaic(
             },
         };
         match app.covers.get(source, cover.as_deref(), false) {
-            Some(tex) => egui::Image::new((tex, cell.size()))
-                .corner_radius(corners)
-                .paint_at(ui, cell),
+            Some(art) => {
+                let tex = art.at(cell.width() * ui.ctx().pixels_per_point());
+                egui::Image::new((tex, cell.size()))
+                    .corner_radius(corners)
+                    .paint_at(ui, cell);
+            }
             None => widgets::wash(ui.painter(), cell, &format!("{name}{n}"), 0.0, 1.0),
         }
     }
@@ -569,7 +561,7 @@ pub fn dj_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::pill(ui, "Stop", Some(Icon::Close), PillStyle::Outline, accent)
+                        if widgets::pill(ui, "Stop", Some(Icon::Close), PillStyle::Soft, accent)
                             .clicked()
                         {
                             actions.push(Action::StopDj);
@@ -587,70 +579,56 @@ pub fn dj_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .id_salt("dj")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            widgets::caps(ui, "Start with", FAINT);
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
-                if tile(
-                    ui,
-                    "Whole library",
-                    "Anything, well mixed",
-                    "everything",
-                    vec2(250.0, 96.0),
-                    Some(Icon::Shuffle),
-                )
-                .clicked()
-                {
-                    actions.push(Action::StartDj(Seed::Everything));
-                }
-                if let Some(track) = &playing {
-                    let detail = format!("{} · {}", track.title, track.artist);
-                    if tile(
-                        ui,
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width();
+            section_title(ui, "Start with", width, |_| {});
+            let start = 1 + usize::from(playing.is_some());
+            wall(ui, start, 250.0, 92.0, |ui, i, size| {
+                let (title, detail, seed, icon, dj) = match &playing {
+                    Some(track) if i == 1 => (
                         "Like what is playing",
-                        &detail,
-                        &track.album,
-                        vec2(250.0, 96.0),
-                        Some(Icon::Disc),
-                    )
-                    .clicked()
-                    {
-                        actions.push(Action::StartDj(Seed::Track(Box::new(track.clone()))));
-                    }
+                        format!("{} · {}", track.title, track.artist),
+                        track.album.as_str(),
+                        Icon::Disc,
+                        Seed::Track(Box::new(track.clone())),
+                    ),
+                    _ => (
+                        "Whole library",
+                        "Anything, well mixed".to_string(),
+                        "everything",
+                        Icon::Shuffle,
+                        Seed::Everything,
+                    ),
+                };
+                if tile(ui, title, &detail, seed, size, Some(icon)).clicked() {
+                    actions.push(Action::StartDj(dj));
                 }
             });
             if !genres.is_empty() {
-                ui.add_space(26.0);
-                widgets::caps(ui, "Genres", FAINT);
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
-                    for (genre, count) in genres.iter().take(30) {
-                        let detail = format!("{count} {}", plural(*count, "album"));
-                        if tile(ui, genre, &detail, genre, vec2(178.0, 78.0), None).clicked() {
-                            actions.push(Action::StartDj(Seed::Genre(genre.clone())));
-                        }
+                ui.add_space(SECTION);
+                section_title(ui, "Genres", width, |_| {});
+                wall(ui, genres.len().min(30), 170.0, 76.0, |ui, i, size| {
+                    let (genre, count) = &genres[i];
+                    let detail = format!("{count} {}", plural(*count, "album"));
+                    if tile(ui, genre, &detail, genre, size, None).clicked() {
+                        actions.push(Action::StartDj(Seed::Genre(genre.clone())));
                     }
                 });
             }
             if !decades.is_empty() {
-                ui.add_space(26.0);
-                widgets::caps(ui, "Decades", FAINT);
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
-                    for &decade in decades.iter().rev() {
-                        let label = format!("{decade}s");
-                        if tile(ui, &label, "", &label, vec2(120.0, 64.0), None).clicked() {
-                            actions.push(Action::StartDj(Seed::Decade(decade)));
-                        }
+                ui.add_space(SECTION);
+                section_title(ui, "Decades", width, |_| {});
+                wall(ui, decades.len(), 124.0, 60.0, |ui, i, size| {
+                    let decade = decades[decades.len() - 1 - i];
+                    let label = format!("{decade}s");
+                    if tile(ui, &label, "", &label, size, None).clicked() {
+                        actions.push(Action::StartDj(Seed::Decade(decade)));
                     }
                 });
             }
             if !artists.is_empty() {
-                ui.add_space(26.0);
-                widgets::caps(ui, "Artist mixes", FAINT);
-                ui.add_space(10.0);
+                ui.add_space(SECTION);
+                section_title(ui, "Artist mixes", width, |_| {});
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
                     for (name, _) in &artists {
@@ -662,6 +640,29 @@ pub fn dj_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             }
             ui.add_space(30.0);
         });
+}
+
+/// `count` cards in rows that fill the width.
+fn wall(
+    ui: &mut Ui,
+    count: usize,
+    least: f32,
+    height: f32,
+    mut draw: impl FnMut(&mut Ui, usize, Vec2),
+) {
+    let (cols, size, gap) = cards::fill(ui.available_width(), count, least);
+    for row in 0..count.div_ceil(cols) {
+        if row > 0 {
+            ui.add_space(GAP);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for i in row * cols..((row + 1) * cols).min(count) {
+                ui.add_space(cards::before(i - row * cols, size, gap));
+                draw(ui, i, vec2(size, height));
+            }
+        });
+    }
 }
 
 /// A coloured card that starts something; lifts a little on hover.
@@ -844,7 +845,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
 pub(super) fn title(ui: &mut Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
-            .font(theme::serif(26.0))
+            .font(theme::medium(19.0))
             .color(TEXT),
     );
     ui.add_space(6.0);

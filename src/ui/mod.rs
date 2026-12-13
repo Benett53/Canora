@@ -1813,8 +1813,13 @@ impl App {
                 }
             })
             .collect();
-        // Stable: equal scores keep the source's order.
-        scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        // Albums by the artist searched for come before those that only name
+        // them. Stable: equal scores keep the source's order.
+        let wanted = crate::model::fold(query);
+        scored.sort_by_key(|(s, a)| {
+            let theirs = !wanted.is_empty() && crate::model::fold(&a.artist) == wanted;
+            std::cmp::Reverse((theirs, *s))
+        });
         let found: Vec<Album> = scored.into_iter().map(|(_, a)| a.clone()).collect();
         let artists: Vec<Artist> = if matcher.is_empty() {
             Vec::new()
@@ -1824,7 +1829,7 @@ impl App {
                 .iter()
                 .filter_map(|a| matcher.score(&crate::model::fold(&a.name)).map(|s| (s, a)))
                 .collect();
-            scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+            scored.sort_by_key(|(s, a)| std::cmp::Reverse(artist_rank(&wanted, a, *s)));
             scored
                 .into_iter()
                 .take(16)
@@ -2362,5 +2367,41 @@ impl eframe::App for App {
             self.apply(action);
         }
         self.toast_ui(&ctx);
+    }
+}
+
+/// Order of artists found for `wanted`: the very name, then names that begin
+/// with it, then by score and by how much there is of them.
+fn artist_rank(wanted: &str, artist: &Artist, score: u32) -> (bool, bool, u32, usize) {
+    let name = crate::model::fold(&artist.name);
+    (
+        name == wanted,
+        name.starts_with(wanted),
+        score,
+        artist.album_count,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_artist_searched_for_comes_first() {
+        let artist = |name: &str, album_count| Artist {
+            name: name.into(),
+            album_count,
+            track_count: 0,
+            genre: None,
+            cover: None,
+        };
+        let mut found = [
+            artist("Otis & Mina", 1),
+            artist("Mina & Otis", 1),
+            artist("Mina", 9),
+        ];
+        found.sort_by_key(|a| std::cmp::Reverse(artist_rank("mina", a, 5)));
+        let names: Vec<&str> = found.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Mina", "Mina & Otis", "Otis & Mina"]);
     }
 }

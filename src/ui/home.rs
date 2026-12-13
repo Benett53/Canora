@@ -8,6 +8,8 @@ use egui::{
     Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
+use super::cards::{self, Face, GAP};
+use super::glass::{self, Tone};
 use super::icons::{self, Icon};
 use super::lists;
 use super::picks::{MixPage, Stored};
@@ -20,7 +22,8 @@ use crate::history;
 use crate::model::{Album, Track, format_length};
 use crate::smart::{Order, Played, Smart};
 
-const GAP: f32 = 22.0;
+/// Between the sections of the page.
+pub(super) const SECTION: f32 = 36.0;
 const ROW: f32 = 50.0;
 
 fn greeting(hour: u32) -> &'static str {
@@ -74,28 +77,26 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
         return;
     };
-    egui::ScrollArea::vertical()
-        .id_salt("home")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if ready {
-                for_you(app, ui, &stored, actions);
-                ui.add_space(30.0);
-            }
-            if stored.home.learning && !app.config.taste_asked {
-                taste_question(app, ui, &stored, actions);
-                ui.add_space(30.0);
-            }
-            sections(app, ui, &id, &stored, albums.as_deref(), actions);
-            ui.add_space(34.0);
-        });
+    cards::scroll(ui, "home", |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if ready {
+            for_you(app, ui, &stored, actions);
+            ui.add_space(SECTION);
+        }
+        if stored.home.learning && !app.config.taste_asked {
+            taste_question(app, ui, &stored, actions);
+            ui.add_space(SECTION);
+        }
+        sections(app, ui, &id, &stored, albums.as_deref(), actions);
+        ui.add_space(SECTION);
+    });
 }
 
 /// The wide card at the top: one click, and something good plays.
 fn for_you(app: &mut App, ui: &mut Ui, stored: &Stored, actions: &mut Vec<Action>) {
     let accent = app.accent;
-    let width = ui.available_width() - 6.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 148.0), Sense::click());
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 152.0), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -106,34 +107,40 @@ fn for_you(app: &mut App, ui: &mut Ui, stored: &Stored, actions: &mut Vec<Action
         response.contains_pointer(),
         0.2,
     );
-    let base = theme::mix(theme::BASE, accent, 0.2 + 0.05 * hover);
-    ui.painter().rect_filled(rect, CornerRadius::same(16), base);
+    glass::pane(ui, rect, 22.0, Tone { hover, tint: 1.0 });
 
-    // A row of covers from the mix on the right, fading into the card.
+    // Covers from the mix fill the rest of the card, side by side.
+    const SIDE: f32 = 108.0;
+    const SPACE: f32 = 14.0;
+    const TEXT_END: f32 = 470.0;
+    let room = ((width - TEXT_END - 22.0 + SPACE) / (SIDE + SPACE)).floor();
     let mut covers: Vec<(&str, Option<&str>)> = Vec::new();
     for t in &stored.home.pool {
+        if covers.len() >= room.max(0.0) as usize {
+            break;
+        }
         let cover = t.cover.as_deref();
         if cover.is_some() && !covers.iter().any(|c| c.1 == cover) {
             covers.push((&t.source, cover));
-            if covers.len() == 5 {
-                break;
-            }
         }
     }
-    let size = 104.0;
-    let shown = (((width - 500.0) / 78.0).floor().max(0.0) as usize).min(covers.len());
-    for (n, (source, cover)) in covers.into_iter().take(shown).enumerate().rev() {
-        let x = rect.right() - 22.0 - size - 78.0 * n as f32;
-        let at = Rect::from_min_size(
-            pos2(x, rect.center().y - size / 2.0 - 3.0 * hover),
-            Vec2::splat(size),
-        );
-        widgets::shadow(ui.painter(), at, 8.0, 120);
+    for (n, (source, cover)) in covers.into_iter().enumerate() {
+        let x = rect.right() - 22.0 - SIDE - (SIDE + SPACE) * n as f32;
+        let at = Rect::from_min_size(pos2(x, rect.center().y - SIDE / 2.0), Vec2::splat(SIDE));
+        widgets::shadow(ui.painter(), at, 10.0, 90);
         let tex = app.covers.get(source, cover, false);
-        widgets::cover(ui, at, tex, cover.unwrap_or(""), 8.0);
+        widgets::cover(ui, at, tex, cover.unwrap_or(""), 10.0);
     }
 
-    let disc = Rect::from_center_size(pos2(rect.left() + 64.0, rect.center().y), Vec2::splat(68.0));
+    let (inset, space) = if width < 420.0 {
+        (18.0, 18.0)
+    } else {
+        (30.0, 24.0)
+    };
+    let disc = Rect::from_center_size(
+        pos2(rect.left() + inset + 34.0, rect.center().y),
+        Vec2::splat(68.0),
+    );
     ui.painter()
         .circle_filled(disc.center(), 34.0 + 1.5 * hover, accent);
     icons::paint(
@@ -142,24 +149,20 @@ fn for_you(app: &mut App, ui: &mut Ui, stored: &Stored, actions: &mut Vec<Action
         Icon::Play,
         theme::on(accent),
     );
-    let x = disc.right() + 24.0;
-    let text_w = 310.0;
-    let title = ui.painter().layout_job(theme::line_job(
-        "Play something for me",
-        theme::serif(28.0),
-        TEXT,
-        text_w,
-    ));
+    let x = disc.right() + space;
+    let text_w = (rect.right() - x - 22.0).min(310.0);
+    let title = theme::heading(ui.painter(), "Play something for me", 28.0, text_w);
     let detail = if stored.home.learning {
         "Gets better with every song you play"
     } else {
         "Favourites and songs you have not heard yet"
     };
-    let detail = ui.painter().layout_job(theme::line_job(
+    let detail = ui.painter().layout_job(theme::block_job(
         detail,
         theme::sans(13.0),
         theme::white(190),
         text_w,
+        2,
     ));
     let top = rect.center().y - (title.size().y + detail.size().y + 4.0) / 2.0;
     let detail_y = top + title.size().y + 4.0;
@@ -177,50 +180,46 @@ fn for_you(app: &mut App, ui: &mut Ui, stored: &Stored, actions: &mut Vec<Action
 /// Asked once, while there is no history to go by.
 fn taste_question(app: &mut App, ui: &mut Ui, stored: &Stored, actions: &mut Vec<Action>) {
     let accent = app.accent;
-    egui::Frame::NONE
-        .fill(theme::white(8))
-        .corner_radius(16)
-        .inner_margin(egui::Margin::symmetric(22, 18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width() - 6.0);
-            lists::title(ui, "Who do you like?");
-            ui.label(
-                egui::RichText::new(
-                    "Pick a few artists, and the suggestions start from them. \
+    glass::frame(ui, 22.0, vec2(22.0, 20.0), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        lists::title(ui, "Who do you like?");
+        ui.label(
+            egui::RichText::new(
+                "Pick a few artists, and the suggestions start from them. \
                      You can change this later with the heart on an artist's page.",
-                )
-                .font(theme::sans(13.0))
-                .color(DIM),
-            );
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for name in stored.home.known.iter().take(36) {
-                    let on = app.likes_artist(name);
-                    if widgets::chip(ui, name, on, accent).clicked() {
-                        actions.push(Action::LikeArtist(name.clone(), !on));
-                    }
+            )
+            .font(theme::sans(13.0))
+            .color(DIM),
+        );
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for name in stored.home.known.iter().take(36) {
+                let on = app.likes_artist(name);
+                if widgets::chip(ui, name, on, accent).clicked() {
+                    actions.push(Action::LikeArtist(name.clone(), !on));
                 }
-            });
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let any = !app.config.favourite_artists.is_empty();
-                ui.add_enabled_ui(any, |ui| {
-                    if widgets::pill(ui, "Done", Some(Icon::Check), PillStyle::Primary, accent)
-                        .clicked()
-                    {
-                        app.config.taste_asked = true;
-                        app.save_config();
-                        actions.push(Action::NewHome);
-                    }
-                });
-                if widgets::pill(ui, "Not now", None, PillStyle::Ghost, accent).clicked() {
+            }
+        });
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let any = !app.config.favourite_artists.is_empty();
+            ui.add_enabled_ui(any, |ui| {
+                if widgets::pill(ui, "Done", Some(Icon::Check), PillStyle::Primary, accent)
+                    .clicked()
+                {
                     app.config.taste_asked = true;
                     app.save_config();
+                    actions.push(Action::NewHome);
                 }
             });
+            if widgets::pill(ui, "Not now", None, PillStyle::Ghost, accent).clicked() {
+                app.config.taste_asked = true;
+                app.save_config();
+            }
         });
+    });
 }
 
 fn sections(
@@ -263,8 +262,6 @@ fn sections(
             ui,
             "Mixes for today",
             mixes.len(),
-            178.0,
-            62.0,
             &mut |app, ui, i, size, actions| {
                 mix_card(app, ui, source, &mixes[i].0, mixes[i].1, size, actions)
             },
@@ -291,8 +288,6 @@ fn sections(
             ui,
             "Artists to get to know",
             artists.len(),
-            150.0,
-            56.0,
             &mut |app, ui, i, size, actions| {
                 artist_card(app, ui, source, &artists[i], size, actions)
             },
@@ -343,19 +338,22 @@ type Card<'a> = &'a mut dyn FnMut(&mut App, &mut Ui, usize, f32, &mut Vec<Action
 
 /// A heading with arrows and one row of cards; the arrows turn the page.
 #[allow(clippy::too_many_arguments)]
-fn shelf(
+pub(super) fn shelf(
     app: &mut App,
     ui: &mut Ui,
     title: &str,
     count: usize,
-    card: f32,
-    below: f32,
     draw: Card,
     actions: &mut Vec<Action>,
 ) {
-    let width = ui.available_width() - 6.0;
-    let cols = ((width + GAP) / (card + GAP)).floor().max(1.0) as usize;
-    let size = ((width - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+    let width = ui.available_width();
+    let (cols, mut size, mut gap) = cards::columns(width, false);
+    let full = ((width + GAP) / count.max(1) as f32 - GAP).floor();
+    if count < cols && full <= size * 1.4 {
+        // Nearly a full row: the cards grow to fill it.
+        size = full;
+        gap = (width - full * count as f32) / (count as f32 - 1.0).max(1.0);
+    }
     let first = app.shelves.get(title).copied().unwrap_or(0);
     let last = count.saturating_sub(cols);
     let first = first.min(last);
@@ -386,9 +384,10 @@ fn shelf(
             ui.multiply_opacity(0.2 + 0.8 * t);
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            let (rect, _) = ui.allocate_exact_size(vec2(0.0, size + below), Sense::hover());
-            ui.add_space(-GAP);
+            ui.spacing_mut().item_spacing.x = gap;
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(0.0, cards::tile_height(size, false)), Sense::hover());
+            ui.add_space(-gap);
             // Only what comes into view is drawn and asks for covers.
             if ui.is_rect_visible(rect.expand2(vec2(width, 0.0))) {
                 for i in first..(first + cols).min(count) {
@@ -397,33 +396,26 @@ fn shelf(
             }
         });
     });
-    ui.add_space(26.0);
+    ui.add_space(SECTION);
 }
 
-fn section_title(ui: &mut Ui, title: &str, width: f32, extra: impl FnOnce(&mut Ui)) {
+pub(super) fn section_title(ui: &mut Ui, title: &str, width: f32, extra: impl FnOnce(&mut Ui)) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
-    let galley = ui.painter().layout_job(theme::line_job(
-        title,
-        theme::serif(23.0),
-        TEXT,
-        width - 220.0,
-    ));
-    ui.painter().galley(
-        pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
-        galley,
-        TEXT,
+    let mut side = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::right_to_left(Align::Center)),
     );
-    extra(
-        &mut ui.new_child(
-            UiBuilder::new()
-                .max_rect(rect)
-                .layout(Layout::right_to_left(Align::Center)),
-        ),
-    );
-    ui.add_space(10.0);
+    extra(&mut side);
+    // The title has what the buttons leave.
+    let room = width - side.min_rect().width() - 16.0;
+    let galley = theme::heading(ui.painter(), title, 23.0, room);
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(rect.left(), y), galley, TEXT);
+    ui.add_space(12.0);
 }
 
-fn album_shelf(
+pub(super) fn album_shelf(
     app: &mut App,
     ui: &mut Ui,
     title: &str,
@@ -437,8 +429,6 @@ fn album_shelf(
         ui,
         title,
         albums.len(),
-        156.0,
-        56.0,
         &mut |app, ui, i, size, actions| {
             actions.extend(views::album_card(
                 ui,
@@ -447,6 +437,7 @@ fn album_shelf(
                 app.accent,
                 &albums[i],
                 size,
+                false,
                 &playlists,
             ));
         },
@@ -464,71 +455,35 @@ fn mix_card(
     actions: &mut Vec<Action>,
 ) {
     let accent = app.accent;
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size + 62.0), Sense::click());
-    let base = Rect::from_min_size(rect.min, Vec2::splat(size));
-    let home = Rect::from_center_size(base.right_bottom() - vec2(30.0, 30.0), Vec2::splat(42.0));
-    let play = ui.interact(home, response.id.with("play"), Sense::click());
-    let hovered = response.contains_pointer() || widgets::menu_open(&response);
-    let lift = widgets::anim(ui.ctx(), response.id.with("lift"), hovered, 0.2);
-    let cover = base.translate(vec2(0.0, -4.0 * lift));
-    if lift > 0.0 {
-        widgets::shadow(ui.painter(), cover, 10.0, (160.0 * lift) as u8);
-    }
-    lists::mosaic(
-        app,
-        ui,
-        cover,
-        source,
-        &mix.title,
-        None,
-        Some(&mix.tracks),
-        false,
-    );
-    if lift > 0.0 {
-        ui.painter().rect_filled(
-            cover,
-            CornerRadius::same(10),
-            theme::black((40.0 * lift) as u8),
-        );
-        let over = widgets::anim(ui.ctx(), play.id.with("over"), play.hovered(), 0.14);
-        let disc = home.translate(vec2(0.0, 8.0 * (1.0 - lift) - 4.0 * lift));
-        let fill = theme::mix(accent, Color32::WHITE, 0.12 * over).gamma_multiply(lift);
-        widgets::shadow(ui.painter(), disc, 21.0, (120.0 * lift) as u8);
-        ui.painter()
-            .circle_filled(disc.center(), 21.0 * (0.8 + 0.2 * lift), fill);
-        icons::paint(
-            ui.painter(),
-            disc.shrink(13.0).translate(vec2(1.5, 0.0)),
-            Icon::Play,
-            theme::on(accent).gamma_multiply(lift),
-        );
-    }
-    let painter = ui.painter();
-    let title = painter.layout_job(theme::line_job(&mix.title, theme::medium(14.0), TEXT, size));
-    let detail = painter.layout_job(theme::block_job(
-        &mix.detail,
-        theme::sans(12.0),
-        DIM,
-        size,
-        2,
-    ));
-    let top = base.bottom() + 10.0;
-    let detail_y = top + title.size().y + 2.0;
-    painter.galley(pos2(rect.left(), top), title, TEXT);
-    painter.galley(pos2(rect.left(), detail_y), detail, DIM);
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    let face = Face {
+        title: &mix.title,
+        sub: &mix.detail,
+        ..Default::default()
+    };
+    let Some(hit) = cards::tile(ui, accent, size, false, &face, &mut |ui, rect, _| {
+        lists::mosaic(
+            app,
+            ui,
+            rect,
+            source,
+            &mix.title,
+            None,
+            Some(&mix.tracks),
+            false,
+        )
+    }) else {
+        return;
+    };
     let open = Action::Navigate(View::Mix(MixPage {
         label,
         mix: mix.clone(),
     }));
-    if play.clicked() {
+    if hit.play.clicked() {
         actions.push(Action::Queue(mix.tracks.clone(), Intent::Play));
-    } else if response.clicked() {
+    } else if hit.open.clicked() {
         actions.push(open);
     }
-    response.context_menu(|ui| {
+    hit.menu(|ui| {
         ui.set_min_width(170.0);
         for (label, intent) in [
             ("Play", Intent::Play),
@@ -564,52 +519,30 @@ fn artist_card(
     size: f32,
     actions: &mut Vec<Action>,
 ) {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size + 56.0), Sense::click());
-    let portrait = Rect::from_min_size(rect.min, Vec2::splat(size));
-    let tex = app.covers.get(source, artist.cover.as_deref(), false);
-    let hover = widgets::anim(
-        ui.ctx(),
-        response.id.with("hover"),
-        response.hovered(),
-        0.16,
+    let name = &artist.name;
+    let playlists = app.editable_playlists(source);
+    views::artist_tile(
+        app,
+        ui,
+        &views::Portrait {
+            source,
+            name,
+            cover: artist.cover.as_deref(),
+            sub: &artist.reason,
+            extra: "",
+        },
+        size,
+        false,
+        &playlists,
+        actions,
     );
-    if hover > 0.0 {
-        widgets::shadow(ui.painter(), portrait, size / 2.0, (150.0 * hover) as u8);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    widgets::cover(ui, portrait, tex, &artist.name, (size / 2.0).min(255.0));
-    if hover > 0.0 {
-        ui.painter().circle_stroke(
-            portrait.center(),
-            size / 2.0,
-            egui::Stroke::new(1.5, theme::white(60).gamma_multiply(hover)),
-        );
-    }
-    let mut y = portrait.bottom() + 10.0;
-    for (text, font, color) in [
-        (&artist.name, theme::medium(13.5), TEXT),
-        (&artist.reason, theme::sans(12.0), DIM),
-    ] {
-        let line = ui
-            .painter()
-            .layout_job(theme::line_job(text, font, color, size));
-        let at = pos2(portrait.center().x - line.size().x / 2.0, y);
-        y += line.size().y + 2.0;
-        ui.painter().galley(at, line, color);
-    }
-    if response
-        .on_hover_text(format!("{}\n{}", artist.name, artist.reason))
-        .clicked()
-    {
-        actions.push(Action::Navigate(View::Artist(artist.name.clone())));
-    }
 }
 
 /// Songs never played, in columns, each with why it is here.
 fn fresh(app: &mut App, ui: &mut Ui, fresh: &[Suggested], actions: &mut Vec<Action>) {
     const TITLE: &str = "Not heard yet";
     let accent = app.accent;
-    let width = ui.available_width() - 6.0;
+    let width = ui.available_width();
     let tracks = || fresh.iter().map(|s| s.track.clone()).collect::<Vec<_>>();
     section_title(ui, TITLE, width, |ui| {
         if widgets::chip(ui, "Show all", false, accent).clicked() {
@@ -628,11 +561,14 @@ fn fresh(app: &mut App, ui: &mut Ui, fresh: &[Suggested], actions: &mut Vec<Acti
             actions.push(Action::PlayTracks(tracks(), 0));
         }
     });
-    let cols = ((width + GAP) / (300.0 + GAP)).floor().clamp(1.0, 4.0) as usize;
-    let cell = ((width - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+    let least = 300.0_f32.max((width - 3.0 * GAP) / 4.0);
+    let (cols, cell, gap) = cards::split(width, least, GAP);
     for (r, row) in fresh.chunks(cols).take(4).enumerate() {
+        if r > 0 {
+            ui.add_space(12.0);
+        }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = gap;
             for (c, item) in row.iter().enumerate() {
                 let index = r * cols + c;
                 if suggestion(app, ui, item, cell, actions) {
@@ -641,7 +577,7 @@ fn fresh(app: &mut App, ui: &mut Ui, fresh: &[Suggested], actions: &mut Vec<Acti
             }
         });
     }
-    ui.add_space(28.0);
+    ui.add_space(SECTION);
 }
 
 /// One suggested song; `true` when it should play.
@@ -654,7 +590,7 @@ fn suggestion(
 ) -> bool {
     let accent = app.accent;
     let track = &item.track;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 76.0), Sense::click());
     if !ui.is_rect_visible(rect) {
         return false;
     }
@@ -663,19 +599,10 @@ fn suggestion(
         || widgets::menu_open(&response)
         || egui::Popup::is_id_open(ui.ctx(), more_id.with("popup"));
     let hover = widgets::anim(ui.ctx(), response.id.with("hover"), hovered, 0.14);
-    if hover > 0.0 {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(10),
-            theme::white(10).gamma_multiply(hover),
-        );
-    }
-    let cover = Rect::from_min_size(
-        pos2(rect.left() + 6.0, rect.center().y - 25.0),
-        Vec2::splat(50.0),
-    );
+    glass::pane(ui, rect, 16.0, Tone { hover, tint: 0.0 });
+    let cover = Rect::from_min_size(rect.min + Vec2::splat(10.0), Vec2::splat(56.0));
     let tex = app.covers.get(&track.source, track.cover.as_deref(), false);
-    widgets::cover(ui, cover, tex, &track.album, 6.0);
+    widgets::cover(ui, cover, tex, &track.album, 8.0);
     let playing = app
         .snap
         .current()
@@ -683,31 +610,31 @@ fn suggestion(
     if hover > 0.0 {
         ui.painter().rect_filled(
             cover,
-            CornerRadius::same(6),
+            CornerRadius::same(8),
             theme::black(120).gamma_multiply(hover),
         );
         icons::paint(
             ui.painter(),
-            cover.shrink(15.0).translate(vec2(1.0, 0.0)),
+            cover.shrink(18.0).translate(vec2(1.0, 0.0)),
             Icon::Play,
             TEXT.gamma_multiply(hover),
         );
     }
     let x = cover.right() + 12.0;
-    let text_w = rect.right() - x - 8.0 - 66.0 * hover;
+    let text_w = rect.right() - x - 14.0 - 60.0 * hover;
     let title_color = if playing {
         theme::mix(accent, TEXT, 0.25)
     } else {
         TEXT
     };
-    let mut y = rect.top() + 7.0;
+    let mut y = rect.top() + 12.0;
     for (text, font, color) in [
         (&track.title, theme::medium(13.5), title_color),
-        (&track.artist, theme::sans(12.0), DIM),
+        (&track.artist, theme::sans(12.0), cards::soft()),
         (
             &item.reason,
             theme::sans(11.5),
-            theme::mix(accent, DIM, 0.45),
+            theme::mix(accent, TEXT, 0.2),
         ),
     ] {
         let line = ui
@@ -952,6 +879,7 @@ pub fn favourites_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             &app.liked,
             accent,
             &albums,
+            crate::config::Look::Tiles,
             "liked-albums",
             &playlists,
             actions,

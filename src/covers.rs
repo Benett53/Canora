@@ -19,6 +19,8 @@ use crate::source::{Backend, Registry};
 
 pub const THUMB: u32 = 256;
 pub const LARGE: u32 = 720;
+/// Average brightness a backdrop may have, of 255.
+const ROOM_LIGHT: f32 = 120.0;
 const WORKERS: usize = 4;
 /// Requests beyond this are dropped (oldest first) during fast scrolling.
 const MAX_QUEUE: usize = 160;
@@ -306,7 +308,18 @@ fn to_color_image(rgb: &RgbImage) -> ColorImage {
 
 fn backdrop(rgb: &RgbImage) -> ColorImage {
     let small = image::imageops::resize(rgb, 40, 40, FilterType::Triangle);
-    let blurred = image::imageops::fast_blur(&small, 3.5);
+    let mut blurred = image::imageops::fast_blur(&small, 3.5);
+    // Text sits on it: a white cover must not make a white room.
+    let sum: f32 = blurred
+        .pixels()
+        .map(|p| 0.3 * p[0] as f32 + 0.59 * p[1] as f32 + 0.11 * p[2] as f32)
+        .sum();
+    let mean = sum / (40.0 * 40.0);
+    if mean > ROOM_LIGHT {
+        for v in blurred.iter_mut() {
+            *v = (*v as f32 * ROOM_LIGHT / mean) as u8;
+        }
+    }
     to_color_image(&blurred)
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{Action, App, Edit, Job, Load, Pick, View, plural};
-use crate::config;
+use crate::config::{self, Config, Look};
 use crate::discover::{self, Home, Mix};
 use crate::history::{self, Record};
 use crate::mix::{Candidate, Rng, choose};
@@ -178,6 +178,15 @@ impl App {
 
     pub fn likes_album(&self, album: &Album) -> bool {
         album_liked(&self.liked, album)
+    }
+
+    /// Remembers how a page is shown, once it changed.
+    pub fn set_look(&mut self, of: impl Fn(&mut Config) -> &mut Look, look: Look) {
+        let saved = of(&mut self.config);
+        if *saved != look {
+            *saved = look;
+            self.save_config();
+        }
     }
 
     pub fn likes_artist(&self, name: &str) -> bool {

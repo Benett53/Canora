@@ -437,6 +437,9 @@ fn strip_word_times(text: &str) -> String {
 pub struct Artist {
     pub name: String,
     pub album_count: usize,
+    pub track_count: u32,
+    /// Genre of the first album that names one.
+    pub genre: Option<String>,
     /// Cover of one of the artist's albums, used as the portrait.
     pub cover: Option<String>,
 }
@@ -450,9 +453,15 @@ pub fn artists_of(albums: &[Album]) -> Vec<Artist> {
         let entry = map.entry(key).or_insert_with(|| Artist {
             name: album.artist.clone(),
             album_count: 0,
+            track_count: 0,
+            genre: None,
             cover: None,
         });
         entry.album_count += 1;
+        entry.track_count += album.track_count;
+        if entry.genre.is_none() {
+            entry.genre = album.genre.clone();
+        }
         if entry.cover.is_none() {
             entry.cover = album.cover.clone();
         }

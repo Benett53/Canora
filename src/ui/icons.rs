@@ -43,6 +43,9 @@ pub enum Icon {
     Moon,
     Forward,
     Check,
+    /// Small tiles.
+    Grid,
+    List,
 }
 
 struct Canvas<'a> {
@@ -200,6 +203,19 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 );
             }
             c.ring(0.5, 0.5, 0.29, 0.06);
+        }
+        Icon::Grid => {
+            for x in [0.14, 0.415, 0.69] {
+                for y in [0.14, 0.415, 0.69] {
+                    c.rect(x, y, x + 0.17, y + 0.17, 0.04);
+                }
+            }
+        }
+        Icon::List => {
+            for y in [0.2, 0.46, 0.72] {
+                c.rect(0.12, y, 0.22, y + 0.09, 0.04);
+                c.rect(0.32, y, 0.88, y + 0.09, 0.04);
+            }
         }
         Icon::Albums => {
             c.rect_line(0.16, 0.16, 0.46, 0.46, 0.06, W);

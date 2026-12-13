@@ -522,31 +522,13 @@ pub fn wash(painter: &Painter, rect: Rect, seed: &str, radius: f32, light: f32) 
     let hue = (hash % 360) as f32;
     let a = hsl(hue, 0.32, 0.22 * light);
     let b = hsl((hue + 40.0) % 360.0, 0.38, 0.11 * light);
-    // The rim takes the middle tone so the inset gradient has no hard edge.
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(radius as u8),
-        theme::mix(a, b, 0.6),
-    );
-    // Diagonal wash, inset so it stays inside the rounded corners.
-    let inner = rect.shrink(radius * 0.3);
-    let mut mesh = Mesh::default();
-    let c = [a, theme::mix(a, b, 0.5), b, theme::mix(a, b, 0.5)];
-    let corners = [
-        inner.left_top(),
-        inner.right_top(),
-        inner.right_bottom(),
-        inner.left_bottom(),
-    ];
-    for (pos, color) in corners.iter().zip(c) {
-        mesh.vertices.push(Vertex {
-            pos: *pos,
-            uv: WHITE_UV,
-            color,
-        });
-    }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    painter.add(mesh);
+    let middle = theme::mix(a, b, 0.5);
+    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    // The rim smooths the corners, which the gradient alone leaves ragged.
+    painter.rect_filled(rect, CornerRadius::same(radius as u8), middle);
+    painter.add(super::glass::gradient(rect.shrink(0.5), radius, |u, v| {
+        theme::mix(a, b, (u + v) / 2.0)
+    }));
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> Color32 {

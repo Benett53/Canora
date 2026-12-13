@@ -190,6 +190,23 @@ pub fn line_job(text: &str, font: FontId, color: Color32, max_width: f32) -> Lay
     job
 }
 
+/// A heading on one line, smaller where the full size does not fit.
+pub fn heading(
+    painter: &egui::Painter,
+    text: &str,
+    size: f32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let set = |size| painter.layout_job(line_job(text, serif(size), TEXT, max_width));
+    for part in [1.0, 0.85, 0.72] {
+        let line = set(size * part);
+        if !line.elided {
+            return line;
+        }
+    }
+    set(size * 0.72)
+}
+
 /// Up to `rows` wrapped lines.
 pub fn block_job(
     text: &str,
@@ -221,7 +238,8 @@ pub fn caps_job(text: &str, size: f32, color: Color32) -> LayoutJob {
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let f = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(
+    // The parts of a colour are stored multiplied by its alpha.
+    Color32::from_rgba_premultiplied(
         f(a.r(), b.r()),
         f(a.g(), b.g()),
         f(a.b(), b.b()),

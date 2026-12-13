@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0
+
+- Search shows the matching artist as a profile with portrait, numbers, albums and buttons; further artists as tiles. Artist pages use the same profile, with related artists.
+- Tiles, small tiles or a list for Songs, Albums and Artists, chosen with the buttons in the top right corner and remembered per page.
+- Home, tiles and profiles drawn as glass panes over the blurred cover, with light that follows the pointer; even spacing and full rows at every window width.
+- Long titles wrap to a second line on tiles; headings shrink instead of being cut off.
+- Hearts on tiles can be clicked; artists can be played from their tile.
+- Search results for albums are no longer limited to two rows.
+- Fixed: selected filter and sort buttons were barely highlighted.
+- Fixed: very bright covers made text hard to read.
+
 ## 0.4.0
 
 - Home page with suggestions from the library: daily mixes, songs not heard yet, artists and albums to try, rediscover, on repeat, recently played and added. Based on plays, skips, favourites and collaborations; computed locally.

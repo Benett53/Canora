@@ -1,5 +1,7 @@
 //! The window: state, background jobs and the actions views trigger.
 
+mod cards;
+mod glass;
 mod home;
 mod icons;
 mod lists;

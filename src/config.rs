@@ -89,6 +89,15 @@ impl Repeat {
     }
 }
 
+/// How a page shows its albums, artists or songs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    Tiles,
+    Small,
+    List,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -128,6 +137,9 @@ pub struct Config {
     pub favourite_artists: Vec<String>,
     /// The question about liked artists on Home was answered or closed.
     pub taste_asked: bool,
+    pub albums_look: Look,
+    pub artists_look: Look,
+    pub songs_look: Look,
 }
 
 impl Default for Config {
@@ -156,6 +168,9 @@ impl Default for Config {
             keep_history: true,
             favourite_artists: Vec::new(),
             taste_asked: false,
+            albums_look: Look::Tiles,
+            artists_look: Look::Tiles,
+            songs_look: Look::List,
         }
     }
 }

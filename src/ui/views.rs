@@ -7,15 +7,17 @@ use egui::{
     Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
+use super::cards::{self, Face, Hit};
+use super::glass::{self, Tone};
 use super::icons::{self, Icon};
 use super::picks::{LikedMap, album_liked};
 use super::theme::{self, DIM, FAINT, TEXT};
 use super::widgets::{self, PillStyle};
 use super::{Action, App, Intent, Load, Pick, Sort, SourceKind, View, plural};
-use crate::config::Repeat;
+use crate::config::{Look, Repeat};
 use crate::covers::Covers;
 use crate::mix::Seed;
-use crate::model::{Album, Artist, Playlist, Track, format_length, format_time};
+use crate::model::{Album, Artist, Playlist, Track, fold, format_length, format_time};
 use crate::player::{Command, PlayState, Sleep};
 use crate::source::Favourite;
 
@@ -261,17 +263,32 @@ fn backdrop(app: &mut App, ui: &Ui) {
         let w = aspect;
         Rect::from_min_max(pos2(0.5 - w / 2.0, 0.0), pos2(0.5 + w / 2.0, 1.0))
     };
-    let tint = |alpha: f32| Color32::from_gray(strength.round() as u8).gamma_multiply(alpha);
-    let mut any = false;
+    let mut layers = Vec::new();
     if let Some((old, _)) = &app.backdrop_prev {
-        painter.image(old.id(), screen, uv, tint(1.0 - fade_in));
-        any = true;
+        layers.push((old.id(), 1.0 - fade_in));
     }
     if let Some(now) = &app.backdrop {
-        painter.image(now.id(), screen, uv, tint(fade_in));
-        any = true;
+        layers.push((now.id(), fade_in));
     }
-    if any {
+    glass::set_room(
+        &ctx,
+        glass::Room {
+            screen,
+            uv,
+            layers: layers.clone(),
+            strength,
+            accent: app.accent,
+        },
+    );
+    let tint = |alpha: f32| Color32::from_gray(strength.round() as u8).gamma_multiply(alpha);
+    for (texture, alpha) in &layers {
+        painter.image(*texture, screen, uv, tint(*alpha));
+    }
+    if layers.is_empty() {
+        // Nothing plays: a faint glow of the accent instead of plain black.
+        let glow = app.accent.gamma_multiply(0.13);
+        widgets::vertical_gradient(&painter, screen, glow, glow.gamma_multiply(0.1));
+    } else {
         widgets::vertical_gradient(
             &painter,
             screen,
@@ -917,13 +934,14 @@ pub(super) fn header(
             ui.add_space(4.0);
         }
         ui.vertical(|ui| {
-            let width = ui.available_width() - 260.0;
-            let galley = ui.painter().layout_job(theme::line_job(
-                title,
-                theme::serif(40.0),
-                TEXT,
-                width.max(200.0),
-            ));
+            // Buttons stand to the right of most titles.
+            let beside = match app.view {
+                View::Home | View::Search => 0.0,
+                View::Albums | View::Artists | View::Songs => cards::SWITCH + 20.0,
+                _ => 260.0,
+            };
+            let width = (ui.available_width() - beside).max(200.0);
+            let galley = theme::heading(ui.painter(), title, 40.0, width);
             let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
             ui.painter().galley(rect.min, galley, TEXT);
             if !detail.is_empty() {
@@ -1017,18 +1035,31 @@ fn albums_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         None => source.name.clone(),
     };
     let mut sort = app.sort;
+    let mut look = app.config.albums_look;
     let accent = app.accent;
+    let all = [
+        (Sort::Artist, "Artist"),
+        (Sort::Title, "Title"),
+        (Sort::Year, "Year"),
+    ];
+    let fits = cards::chips_fit(ui, &all.map(|(_, label)| label));
+    let mut chips = |ui: &mut Ui, (s, label): (Sort, &str)| {
+        if widgets::chip(ui, label, sort == s, accent).clicked() {
+            sort = s;
+        }
+    };
     header(app, ui, "Albums", &detail, actions, |ui| {
-        for (s, label) in [
-            (Sort::Year, "Year"),
-            (Sort::Title, "Title"),
-            (Sort::Artist, "Artist"),
-        ] {
-            if widgets::chip(ui, label, sort == s, accent).clicked() {
-                sort = s;
-            }
+        look = cards::layout_switch(ui, accent, look).unwrap_or(look);
+        if fits {
+            ui.add_space(8.0);
+            all.into_iter().rev().for_each(|s| chips(ui, s));
         }
     });
+    if !fits {
+        ui.horizontal_wrapped(|ui| all.into_iter().for_each(|s| chips(ui, s)));
+        ui.add_space(14.0);
+    }
+    app.set_look(|c| &mut c.albums_look, look);
     app.sort = sort;
     if !source_status(app, ui, actions) {
         return;
@@ -1060,6 +1091,7 @@ fn albums_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         &app.liked,
         accent,
         &albums,
+        look,
         "grid",
         &playlists,
         actions,
@@ -1115,38 +1147,26 @@ pub(super) fn album_grid(
     liked: &LikedMap,
     accent: Color32,
     albums: &[Album],
+    look: Look,
     salt: &str,
     playlists: &[Playlist],
     actions: &mut Vec<Action>,
 ) {
-    let width = ui.available_width() - 6.0;
-    let gap = 26.0;
-    let cols = ((width + gap) / (170.0 + gap)).floor().max(1.0) as usize;
-    let card = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let row_h = card + 56.0;
-    let rows = albums.len().div_ceil(cols);
-    egui::ScrollArea::vertical()
-        .id_salt(salt)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, rows, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 18.0;
-            for row in range {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let start = row * cols;
-                    for album in &albums[start..(start + cols).min(albums.len())] {
-                        if let Some(action) =
-                            album_card(ui, covers, liked, accent, album, card, playlists)
-                        {
-                            actions.push(action);
-                        }
-                    }
-                });
-            }
-            ui.add_space(24.0);
+    if look == Look::List {
+        cards::lines(ui, salt, albums.len(), |ui, i| {
+            actions.extend(album_line(ui, covers, liked, accent, &albums[i], playlists));
         });
+        return;
+    }
+    let small = look == Look::Small;
+    cards::grid(ui, salt, albums.len(), small, |ui, i, size| {
+        actions.extend(album_card(
+            ui, covers, liked, accent, &albums[i], size, small, playlists,
+        ));
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn album_card(
     ui: &mut Ui,
     covers: &mut Covers,
@@ -1154,105 +1174,74 @@ pub(super) fn album_card(
     accent: Color32,
     album: &Album,
     size: f32,
+    small: bool,
     playlists: &[Playlist],
 ) -> Option<Action> {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size + 56.0), Sense::click());
-    let mut action = None;
-    if !ui.is_rect_visible(rect) {
-        return None;
-    }
-    let base = Rect::from_min_size(rect.min, Vec2::splat(size));
-    let disc_home =
-        Rect::from_center_size(base.right_bottom() - vec2(30.0, 30.0), Vec2::splat(42.0));
-    let play = ui.interact(disc_home, response.id.with("play"), Sense::click());
-    let more_rect = Rect::from_center_size(base.right_top() + vec2(-24.0, 24.0), Vec2::splat(32.0));
-    let more_id = response.id.with("more");
-    let menu_open =
-        widgets::menu_open(&response) || egui::Popup::is_id_open(ui.ctx(), more_id.with("popup"));
-    let hovered = response.contains_pointer() || menu_open;
-    let ctx = ui.ctx().clone();
-    // On hover the cover lifts a little and its play button rises into view.
-    let lift = widgets::anim(&ctx, response.id.with("lift"), hovered, 0.2);
-    let cover_rect = base.translate(vec2(0.0, -4.0 * lift));
-    let tex = covers.get(&album.source, album.cover.as_deref(), false);
-    if lift > 0.0 {
-        widgets::shadow(ui.painter(), cover_rect, 8.0, (160.0 * lift) as u8);
-    }
-    widgets::cover(ui, cover_rect, tex, &album.title, 8.0);
-    if lift > 0.0 {
-        ui.painter().rect_filled(
-            cover_rect,
-            CornerRadius::same(8),
-            theme::black((40.0 * lift) as u8),
-        );
-        let over = widgets::anim(&ctx, response.id.with("over"), play.hovered(), 0.14);
-        let disc = disc_home.translate(vec2(0.0, 8.0 * (1.0 - lift) - 4.0 * lift));
-        let radius = 21.0 * (0.8 + 0.2 * lift) * (1.0 + 0.06 * over);
-        let fill = theme::mix(accent, Color32::WHITE, 0.12 * over).gamma_multiply(lift);
-        widgets::shadow(ui.painter(), disc, 21.0, (120.0 * lift) as u8);
-        ui.painter().circle_filled(disc.center(), radius, fill);
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(disc.center(), Vec2::splat(radius * 2.0 - 26.0))
-                .translate(vec2(1.5, 0.0)),
-            Icon::Play,
-            theme::on(accent).gamma_multiply(lift),
-        );
-    }
-    let more = widgets::overlay_button(
-        ui,
-        more_rect.translate(vec2(0.0, -4.0 * lift)),
-        more_id,
-        Icon::More,
-        lift,
-        theme::black(150),
-        "More",
-    );
     let on = album_liked(liked, album);
-    if on {
-        let at = Rect::from_center_size(
-            base.left_top() + vec2(20.0, 20.0 - 4.0 * lift),
-            Vec2::splat(26.0),
-        );
-        ui.painter()
-            .circle_filled(at.center(), 13.0, theme::black(150));
-        icons::paint(ui.painter(), at.shrink(6.0), Icon::Heart, accent);
-    }
-    let cover_rect = base;
-    if play.clicked() {
+    let face = Face {
+        title: &album.title,
+        sub: &album.artist,
+        extra: &cards::some(album.year > 0, || album.year.to_string()),
+        liked: Some(on),
+        ..Default::default()
+    };
+    let hit = cards::tile(ui, accent, size, small, &face, &mut |ui, rect, radius| {
+        let tex = covers.get(&album.source, album.cover.as_deref(), false);
+        widgets::cover(ui, rect, tex, &album.title, radius);
+    })?;
+    album_hit(&hit, album, on, playlists)
+}
+
+fn album_line(
+    ui: &mut Ui,
+    covers: &mut Covers,
+    liked: &LikedMap,
+    accent: Color32,
+    album: &Album,
+    playlists: &[Playlist],
+) -> Option<Action> {
+    let on = album_liked(liked, album);
+    let count = album.track_count as usize;
+    let columns = [
+        (
+            cards::some(album.duration > 0.0, || format_length(album.duration)),
+            96.0,
+        ),
+        (
+            cards::some(count > 0, || format!("{count} {}", plural(count, "song"))),
+            92.0,
+        ),
+        (cards::some(album.year > 0, || album.year.to_string()), 72.0),
+        (album.genre.clone().unwrap_or_default(), 170.0),
+    ];
+    let face = Face {
+        title: &album.title,
+        sub: &album.artist,
+        liked: Some(on),
+        ..Default::default()
+    };
+    let hit = cards::line(ui, accent, &face, &columns, &mut |ui, rect, radius| {
+        let tex = covers.get(&album.source, album.cover.as_deref(), false);
+        widgets::cover(ui, rect, tex, &album.title, radius);
+    })?;
+    album_hit(&hit, album, on, playlists)
+}
+
+/// What a click on an album's tile or line does.
+fn album_hit(hit: &Hit, album: &Album, on: bool, playlists: &[Playlist]) -> Option<Action> {
+    let mut action = None;
+    if hit.play.clicked() {
         action = Some(Action::PlayAlbum(album.clone(), Intent::Play));
-    } else if response.clicked() {
+    } else if hit.heart.as_ref().is_some_and(|h| h.clicked()) {
+        action = Some(Action::Like(Favourite::Album(album.clone()), !on));
+    } else if hit.open.clicked() {
         action = Some(Action::Navigate(View::Album(album.clone())));
     }
-    let painter = ui.painter();
-    let title = painter.layout_job(theme::line_job(
-        &album.title,
-        theme::medium(13.5),
-        TEXT,
-        size,
-    ));
-    let title_h = title.size().y;
-    painter.galley(pos2(rect.left(), cover_rect.bottom() + 10.0), title, TEXT);
-    let sub = if album.year > 0 {
-        format!("{} · {}", album.artist, album.year)
-    } else {
-        album.artist.clone()
-    };
-    let artist = painter.layout_job(theme::line_job(&sub, theme::sans(12.5), DIM, size));
-    painter.galley(
-        pos2(rect.left(), cover_rect.bottom() + 12.0 + title_h),
-        artist,
-        DIM,
-    );
-
-    let mut menu = |ui: &mut Ui| {
+    hit.menu(|ui| {
         if let Some(a) = album_menu(ui, album, on, playlists) {
             action = Some(a);
         }
-    };
-    response.context_menu(&mut menu);
-    play.context_menu(&mut menu);
-    widgets::button_menu(&more, &mut menu);
+    });
     action
 }
 
@@ -1752,7 +1741,9 @@ pub(super) fn track_row(
             x += 42.0;
         }
         let painter = ui.painter();
-        let right = rect.right() - 160.0;
+        // The buttons need room only while they show.
+        let buttons = if app.likes_track(track) { 1.0 } else { hover };
+        let right = rect.right() - egui::lerp(62.0..=160.0, buttons);
         let text_w = (right - x - 12.0).max(40.0);
         let title_color = if current {
             theme::mix(accent, TEXT, 0.25)
@@ -1870,7 +1861,12 @@ fn artists_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ),
         None => source.name.clone(),
     };
-    header(app, ui, "Artists", &detail, actions, |_| {});
+    let accent = app.accent;
+    let mut look = app.config.artists_look;
+    header(app, ui, "Artists", &detail, actions, |ui| {
+        look = cards::layout_switch(ui, accent, look).unwrap_or(look);
+    });
+    app.set_look(|c| &mut c.artists_look, look);
     if !source_status(app, ui, actions) {
         return;
     }
@@ -1881,214 +1877,373 @@ fn artists_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     let source = app.current_source().id.clone();
     let playlists = app.editable_playlists(&source);
-    artist_grid(ui, &mut app.covers, &source, &artists, &playlists, actions);
+    let count = |n: usize| format!("{n} {}", plural(n, "album"));
+    if look == Look::List {
+        cards::lines(ui, "artists", artists.len(), |ui, i| {
+            let artist = &artists[i];
+            let songs = artist.track_count as usize;
+            let columns = [
+                (
+                    cards::some(songs > 0, || format!("{songs} {}", plural(songs, "song"))),
+                    110.0,
+                ),
+                (artist.genre.clone().unwrap_or_default(), 200.0),
+            ];
+            let on = app.likes_artist(&artist.name);
+            let face = Face {
+                title: &artist.name,
+                sub: &count(artist.album_count),
+                round: true,
+                liked: Some(on),
+                ..Default::default()
+            };
+            let hit = cards::line(ui, accent, &face, &columns, &mut |ui, rect, radius| {
+                let tex = app.covers.get(&source, artist.cover.as_deref(), false);
+                widgets::cover(ui, rect, tex, &artist.name, radius);
+            });
+            if let Some(hit) = hit {
+                artist_hit(&hit, &artist.name, on, &playlists, actions);
+            }
+        });
+        return;
+    }
+    let small = look == Look::Small;
+    cards::grid(ui, "artists", artists.len(), small, |ui, i, size| {
+        let artist = &artists[i];
+        let portrait = Portrait {
+            source: &source,
+            name: &artist.name,
+            cover: artist.cover.as_deref(),
+            sub: &count(artist.album_count),
+            extra: artist.genre.as_deref().unwrap_or_default(),
+        };
+        artist_tile(app, ui, &portrait, size, small, &playlists, actions);
+    });
 }
 
-fn artist_grid(
+/// An artist as a tile shows them.
+pub(super) struct Portrait<'a> {
+    pub source: &'a str,
+    pub name: &'a str,
+    pub cover: Option<&'a str>,
+    pub sub: &'a str,
+    pub extra: &'a str,
+}
+
+pub(super) fn artist_tile(
+    app: &mut App,
     ui: &mut Ui,
-    covers: &mut Covers,
-    source: &str,
-    artists: &[Artist],
+    artist: &Portrait,
+    size: f32,
+    small: bool,
     playlists: &[Playlist],
     actions: &mut Vec<Action>,
 ) {
-    let width = ui.available_width() - 6.0;
-    let gap = 26.0;
-    let cols = ((width + gap) / (150.0 + gap)).floor().max(1.0) as usize;
-    let card = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let row_h = card + 50.0;
-    let rows = artists.len().div_ceil(cols);
-    egui::ScrollArea::vertical()
-        .id_salt("artists")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, rows, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 16.0;
-            for row in range {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let start = row * cols;
-                    for artist in &artists[start..(start + cols).min(artists.len())] {
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(card, card + 50.0), Sense::click());
-                        if !ui.is_rect_visible(rect) {
-                            continue;
-                        }
-                        let portrait = Rect::from_min_size(rect.min, Vec2::splat(card));
-                        let tex = covers.get(source, artist.cover.as_deref(), false);
-                        let more_id = response.id.with("more");
-                        let hovered = response.contains_pointer()
-                            || widgets::menu_open(&response)
-                            || egui::Popup::is_id_open(ui.ctx(), more_id.with("popup"));
-                        if hovered {
-                            widgets::shadow(ui.painter(), portrait, card / 2.0, 150);
-                        }
-                        widgets::cover(ui, portrait, tex, &artist.name, (card / 2.0).min(255.0));
-                        if hovered {
-                            ui.painter().circle_stroke(
-                                portrait.center(),
-                                card / 2.0,
-                                egui::Stroke::new(1.5, theme::white(60)),
-                            );
-                        }
-                        let painter = ui.painter();
-                        let name = painter.layout_job(theme::line_job(
-                            &artist.name,
-                            theme::medium(13.5),
-                            TEXT,
-                            card,
-                        ));
-                        let name_w = name.size().x;
-                        painter.galley(
-                            pos2(portrait.center().x - name_w / 2.0, portrait.bottom() + 10.0),
-                            name,
-                            TEXT,
-                        );
-                        painter.text(
-                            pos2(portrait.center().x, portrait.bottom() + 38.0),
-                            Align2::CENTER_CENTER,
-                            format!(
-                                "{} {}",
-                                artist.album_count,
-                                plural(artist.album_count, "album")
-                            ),
-                            theme::sans(12.0),
-                            DIM,
-                        );
-                        if response.clicked() {
-                            actions.push(Action::Navigate(View::Artist(artist.name.clone())));
-                        }
-                        let more = widgets::overlay_button(
-                            ui,
-                            Rect::from_center_size(
-                                portrait.right_top() + vec2(-18.0, 18.0),
-                                Vec2::splat(32.0),
-                            ),
-                            more_id,
-                            Icon::More,
-                            if hovered { 1.0 } else { 0.0 },
-                            theme::black(150),
-                            "More",
-                        );
-                        let mut menu =
-                            |ui: &mut Ui| actions.extend(artist_menu(ui, &artist.name, playlists));
-                        response.context_menu(&mut menu);
-                        widgets::button_menu(&more, &mut menu);
-                    }
-                });
+    let on = app.likes_artist(artist.name);
+    let face = Face {
+        title: artist.name,
+        sub: artist.sub,
+        extra: artist.extra,
+        round: true,
+        liked: Some(on),
+        ..Default::default()
+    };
+    let accent = app.accent;
+    let hit = cards::tile(ui, accent, size, small, &face, &mut |ui, rect, radius| {
+        let tex = app.covers.get(artist.source, artist.cover, false);
+        widgets::cover(ui, rect, tex, artist.name, radius);
+    });
+    if let Some(hit) = hit {
+        artist_hit(&hit, artist.name, on, playlists, actions);
+    }
+}
+
+fn artist_hit(hit: &Hit, name: &str, on: bool, playlists: &[Playlist], actions: &mut Vec<Action>) {
+    if hit.play.clicked() {
+        actions.push(Action::PlayArtist(name.to_string(), Intent::Play));
+    } else if hit.heart.as_ref().is_some_and(|h| h.clicked()) {
+        actions.push(Action::LikeArtist(name.to_string(), !on));
+    } else if hit.open.clicked() {
+        actions.push(Action::Navigate(View::Artist(name.to_string())));
+    }
+    hit.menu(|ui| actions.extend(artist_menu(ui, name, playlists)));
+}
+
+/// A small picture with a name at the side of a profile.
+struct Side {
+    title: String,
+    cover: Option<String>,
+    to: View,
+}
+
+/// The wide pane about one artist: who they are, what to do with their
+/// music, and `side` as far as there is room. Returns whether `side` showed.
+fn profile(
+    app: &mut App,
+    ui: &mut Ui,
+    name: &str,
+    albums: &[Album],
+    side: &[Side],
+    actions: &mut Vec<Action>,
+) -> bool {
+    const PAD: f32 = 22.0;
+    const ITEM: f32 = 100.0;
+    let accent = app.accent;
+    let source = app.current_source().id.clone();
+    let linked = app.view != View::Artist(name.to_string());
+    let width = ui.available_width();
+    let portrait = if width < 620.0 { 104.0 } else { 152.0 };
+    let sense = if linked {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, pane) = ui.allocate_exact_size(vec2(width, portrait + 2.0 * PAD), sense);
+    if !ui.is_rect_visible(rect) {
+        return true;
+    }
+    let hovered = linked && pane.contains_pointer();
+    let hover = widgets::anim(ui.ctx(), pane.id.with("hover"), hovered, 0.2);
+    glass::pane(ui, rect, 22.0, Tone { hover, tint: 0.55 });
+    let round = Rect::from_min_size(rect.min + Vec2::splat(PAD), Vec2::splat(portrait));
+    widgets::shadow(ui.painter(), round, portrait / 2.0, 110);
+    let cover = albums.iter().find_map(|a| a.cover.as_deref());
+    let tex = app
+        .covers
+        .get(&source, cover, true)
+        .or_else(|| app.covers.get(&source, cover, false));
+    widgets::cover(ui, round, tex, name, portrait / 2.0);
+    let rim = egui::Stroke::new(1.5, theme::white(46 + (50.0 * hover) as u8));
+    ui.painter()
+        .circle_stroke(round.center(), portrait / 2.0, rim);
+
+    // Name, numbers and buttons, centred next to the portrait.
+    let x = round.right() + 24.0;
+    let room = rect.right() - PAD - x;
+    let mut songs = 0;
+    let mut length = 0.0;
+    let mut genres: Vec<(&str, usize)> = Vec::new();
+    for a in albums {
+        songs += a.track_count as usize;
+        length += a.duration;
+        if let Some(g) = a.genre.as_deref().filter(|g| !g.is_empty()) {
+            match genres.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(g)) {
+                Some((_, n)) => *n += 1,
+                None => genres.push((g, 1)),
             }
-            ui.add_space(24.0);
-        });
+        }
+    }
+    genres.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let mut facts = vec![format!(
+        "{} {}",
+        albums.len(),
+        plural(albums.len(), "album")
+    )];
+    if songs > 0 {
+        facts.push(format!("{songs} {}", plural(songs, "song")));
+    }
+    if length > 0.0 {
+        facts.push(format_length(length));
+    }
+    facts.extend(genres.iter().take(2).map(|(g, _)| g.to_string()));
+
+    let text_w = room.min(470.0);
+    let painter = ui.painter();
+    let big = if portrait > 110.0 { 38.0 } else { 28.0 };
+    let caps = painter.layout_job(theme::caps_job("Artist", 10.5, cards::soft()));
+    let title = theme::heading(painter, name, big, text_w);
+    let detail = loop {
+        let text = facts.join(" · ");
+        let font = theme::sans(13.0);
+        let line = painter.layout_job(theme::line_job(&text, font, cards::soft(), text_w));
+        if !line.elided || facts.len() == 1 {
+            break line;
+        }
+        facts.pop();
+    };
+    let (caps_h, title_h, detail_h) = (caps.size().y, title.size().y, detail.size().y);
+    let tall = portrait > 110.0;
+    let used = title_h + 2.0 + detail_h + 14.0 + 38.0 + if tall { caps_h + 2.0 } else { 0.0 };
+    let mut y = rect.center().y - used / 2.0;
+    if tall {
+        painter.galley(pos2(x, y), caps, TEXT);
+        y += caps_h + 2.0;
+    }
+    painter.galley(pos2(x, y), title, TEXT);
+    y += title_h + 2.0;
+    painter.galley(pos2(x, y), detail, TEXT);
+    y += detail_h + 14.0;
+    let place = Rect::from_min_size(pos2(x, y), vec2(text_w, 38.0));
+    let playlists = app.editable_playlists(&source);
+    let on = app.likes_artist(name);
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(place)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 10.0;
+    let mut button = |label: &str, icon, style| {
+        widgets::pill(&mut row, label, Some(icon), style, accent).clicked()
+    };
+    if button("Play", Icon::Play, PillStyle::Primary) {
+        actions.push(Action::PlayArtist(name.to_string(), Intent::Play));
+    }
+    // What does not fit is still in the menu.
+    if text_w > 300.0 && button("Shuffle", Icon::Shuffle, PillStyle::Outline) {
+        actions.push(Action::PlayArtist(name.to_string(), Intent::Shuffle));
+    }
+    if text_w > 425.0 && button("Artist mix", Icon::Radio, PillStyle::Outline) {
+        actions.push(Action::StartDj(Seed::Artist(name.to_string())));
+    }
+    if heart_button(&mut row, 34.0, on, accent).clicked() {
+        actions.push(Action::LikeArtist(name.to_string(), !on));
+    }
+    let more = widgets::icon_button(&mut row, Icon::More, 34.0, DIM, "More");
+    widgets::button_menu(&more, |ui| {
+        actions.extend(artist_menu(ui, name, &playlists));
+    });
+    pane.context_menu(|ui| actions.extend(artist_menu(ui, name, &playlists)));
+
+    // Pictures from the right edge, as many as fit.
+    let free = room - text_w - 24.0;
+    let fit = ((free + cards::GAP) / (ITEM + cards::GAP)).floor().max(0.0) as usize;
+    let shown = fit.min(side.len());
+    let top = rect.center().y - (ITEM + 26.0) / 2.0;
+    for (n, item) in side.iter().take(shown).enumerate() {
+        let back = (shown - n) as f32;
+        let left = rect.right() - PAD - back * ITEM - (back - 1.0) * cards::GAP;
+        let at = Rect::from_min_size(pos2(left, top), Vec2::splat(ITEM));
+        let whole = Rect::from_min_size(at.min, vec2(ITEM, ITEM + 26.0));
+        let hit = ui.interact(whole, pane.id.with(("side", n)), Sense::click());
+        let lit = widgets::anim(ui.ctx(), hit.id.with("hover"), hit.hovered(), 0.16);
+        let at = at.translate(vec2(0.0, -3.0 * lit));
+        let radius = if matches!(item.to, View::Artist(_)) {
+            ITEM / 2.0
+        } else {
+            9.0
+        };
+        widgets::shadow(ui.painter(), at, radius, (70.0 + 60.0 * lit) as u8);
+        let tex = app.covers.get(&source, item.cover.as_deref(), false);
+        widgets::cover(ui, at, tex, &item.title, radius);
+        let color = theme::white(165 + (70.0 * lit) as u8);
+        let label =
+            ui.painter()
+                .layout_job(theme::line_job(&item.title, theme::sans(12.0), color, ITEM));
+        let label_x = at.center().x - label.size().x / 2.0;
+        ui.painter()
+            .galley(pos2(label_x, at.bottom() + 9.0), label, color);
+        if hit.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if hit.on_hover_text(&item.title).clicked() {
+            actions.push(Action::Navigate(item.to.clone()));
+        }
+    }
+    if linked {
+        if pane.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if pane.clicked() {
+            actions.push(Action::Navigate(View::Artist(name.to_string())));
+        }
+    }
+    shown >= side.len().min(2)
+}
+
+fn albums_by(app: &App, name: &str) -> Vec<Album> {
+    let all = app.current_source().albums.ready();
+    all.into_iter()
+        .flat_map(|all| all.iter())
+        .filter(|a| a.artist.eq_ignore_ascii_case(name))
+        .cloned()
+        .collect()
 }
 
 fn artist_page(app: &mut App, ui: &mut Ui, name: &str, actions: &mut Vec<Action>) {
     let accent = app.accent;
-    let albums: Vec<Album> = app
-        .current_source()
-        .albums
-        .ready()
-        .map(|all| {
-            all.iter()
-                .filter(|a| a.artist.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let detail = format!("{} {}", albums.len(), plural(albums.len(), "album"));
-    let has = !albums.is_empty();
-    let n = name.to_string();
-    let mut wanted = None;
-    let mut mix = false;
-    let mut chosen = None;
-    let mut liked = None;
-    let playlists = app.editable_playlists(&app.current_source().id.clone());
-    header(app, ui, name, &detail, actions, |ui| {
-        if has {
-            if widgets::pill(
-                ui,
-                "Shuffle",
-                Some(Icon::Shuffle),
-                PillStyle::Outline,
-                accent,
-            )
-            .clicked()
-            {
-                wanted = Some(Intent::Shuffle);
-            }
-            if widgets::pill(ui, "Play all", Some(Icon::Play), PillStyle::Primary, accent).clicked()
-            {
-                wanted = Some(Intent::Play);
-            }
-            if widgets::pill(
-                ui,
-                "Artist mix",
-                Some(Icon::Radio),
-                PillStyle::Ghost,
-                accent,
-            )
-            .on_hover_text("Auto DJ: this artist and others like them")
-            .clicked()
-            {
-                mix = true;
-            }
-            let more = widgets::icon_button(ui, Icon::More, 34.0, DIM, "More");
-            widgets::button_menu(&more, |ui| chosen = artist_menu(ui, &n, &playlists));
-            let on = app.likes_artist(name);
-            if heart_button(ui, 34.0, on, accent).clicked() {
-                liked = Some(!on);
-            }
-        }
-    });
-    actions.extend(chosen);
-    if let Some(on) = liked {
-        actions.push(Action::LikeArtist(n.clone(), on));
-    }
-    if app.related.0 == name && !app.related.1.is_empty() {
-        widgets::caps(ui, "Related artists", FAINT);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            for other in &app.related.1 {
-                // As many as fit on one line.
-                if ui.available_width() < 150.0 {
-                    break;
-                }
-                if widgets::chip(ui, other, false, accent).clicked() {
-                    actions.push(Action::Navigate(View::Artist(other.clone())));
-                }
-            }
-        });
-        ui.add_space(20.0);
-    }
-    if mix {
-        actions.push(Action::StartDj(Seed::Artist(n.clone())));
-    }
-    if let Some(intent) = wanted {
-        actions.push(Action::PlayArtist(n, intent));
-    }
-    if !source_status(app, ui, actions) {
-        return;
-    }
+    let albums = albums_by(app, name);
     if albums.is_empty() {
-        empty(
-            ui,
-            "Nothing by this artist",
-            "Albums in this source list someone else as their artist.",
-        );
+        header(app, ui, name, "", actions, |_| {});
+        if source_status(app, ui, actions) {
+            empty(
+                ui,
+                "Nothing by this artist",
+                "Albums in this source list someone else as their artist.",
+            );
+        }
         return;
     }
-    album_grid(
-        ui,
-        &mut app.covers,
-        &app.liked,
-        accent,
-        &albums,
-        "artist-grid",
-        &playlists,
-        actions,
-    );
+    let related: Vec<String> = if app.related.0 == name {
+        app.related.1.clone()
+    } else {
+        Vec::new()
+    };
+    let known = app.current_source().artists.clone();
+    let side: Vec<Side> = related
+        .iter()
+        .filter_map(|name| {
+            let artist = known.iter().find(|a| a.name.eq_ignore_ascii_case(name))?;
+            Some(Side {
+                title: artist.name.clone(),
+                cover: artist.cover.clone(),
+                to: View::Artist(artist.name.clone()),
+            })
+        })
+        .collect();
+    let playlists = app.editable_playlists(&app.current_source().id.clone());
+    if app.can_go_back() {
+        ui.horizontal(|ui| {
+            if widgets::icon_button(ui, Icon::Back, 34.0, DIM, "Back").clicked() {
+                actions.push(Action::Back);
+            }
+            ui.label(
+                egui::RichText::new("Artist")
+                    .font(theme::sans(13.0))
+                    .color(DIM),
+            );
+        });
+        ui.add_space(8.0);
+    }
+    cards::scroll(ui, &format!("artist {name}"), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let shown = profile(app, ui, name, &albums, &side, actions);
+        if !shown {
+            ui.add_space(18.0);
+            widgets::caps(ui, "Related artists", FAINT);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for other in &related {
+                    if widgets::chip(ui, other, false, accent).clicked() {
+                        actions.push(Action::Navigate(View::Artist(other.clone())));
+                    }
+                }
+            });
+        }
+        ui.add_space(30.0);
+        super::home::section_title(ui, "Albums", ui.available_width(), |_| {});
+        let (cols, size, gap) = cards::columns(ui.available_width(), false);
+        for row in albums.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for album in row {
+                    actions.extend(album_card(
+                        ui,
+                        &mut app.covers,
+                        &app.liked,
+                        accent,
+                        album,
+                        size,
+                        false,
+                        &playlists,
+                    ));
+                }
+            });
+            ui.add_space(cards::GAP);
+        }
+        ui.add_space(14.0);
+    });
 }
-
-// --- Search ---------------------------------------------------------------------------
 
 fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let query = app.query.trim().to_string();
@@ -2154,6 +2309,7 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             &app.liked,
             accent,
             &albums,
+            Look::Tiles,
             "filtered",
             &playlists,
             actions,
@@ -2170,97 +2326,185 @@ fn search_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ),
         _ => None,
     };
-    egui::ScrollArea::vertical()
-        .id_salt("search")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if !artists.is_empty() && !app.search.filtered() {
-                widgets::caps(ui, "Artists", FAINT);
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    for artist in artists.iter() {
-                        let chip = widgets::chip(ui, &artist.name, false, accent);
-                        if chip.clicked() {
-                            actions.push(Action::Navigate(View::Artist(artist.name.clone())));
-                        }
-                        chip.context_menu(|ui| {
-                            let playlists = app.editable_playlists(&app.current_source().id);
-                            actions.extend(artist_menu(ui, &artist.name, &playlists));
-                        });
-                    }
-                });
-                ui.add_space(22.0);
+    // A new query starts every row of results at its beginning.
+    let last = egui::Id::new("search-shown");
+    if ui.data(|d| d.get_temp::<String>(last)).as_ref() != Some(&query) {
+        ui.data_mut(|d| d.insert_temp(last, query.clone()));
+        for title in [MORE_ARTISTS, ARTISTS, ALBUMS] {
+            app.shelves.remove(title);
+        }
+    }
+    cards::scroll(ui, "search", |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if !artists.is_empty() && !app.search.filtered() {
+            found_artists(app, ui, &query, &artists, actions);
+        }
+        if !albums.is_empty() {
+            super::home::album_shelf(app, ui, ALBUMS, &albums, actions);
+        }
+        super::home::section_title(ui, "Songs", ui.available_width(), |_| {});
+        match (&app.search.tracks, tracks) {
+            (_, Some(tracks)) if tracks.is_empty() => {
+                ui.label(egui::RichText::new("No songs match.").color(DIM));
             }
-            if !albums.is_empty() {
-                widgets::caps(ui, "Albums", FAINT);
-                ui.add_space(8.0);
-                let width = ui.available_width() - 6.0;
-                let gap = 22.0;
-                let cols = ((width + gap) / (150.0 + gap)).floor().max(1.0) as usize;
-                let card = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-                let playlists = app.editable_playlists(&app.current_source().id.clone());
-                for row in albums.chunks(cols).take(2) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for album in row {
-                            if let Some(a) = album_card(
-                                ui,
-                                &mut app.covers,
-                                &app.liked,
-                                accent,
-                                album,
-                                card,
-                                &playlists,
-                            ) {
-                                actions.push(a);
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-                }
-                ui.add_space(14.0);
-            }
-            widgets::caps(ui, "Tracks", FAINT);
-            ui.add_space(6.0);
-            match (&app.search.tracks, tracks) {
-                (_, Some(tracks)) if tracks.is_empty() => {
-                    ui.label(egui::RichText::new("No tracks match.").color(DIM));
-                }
-                (_, Some(tracks)) => {
-                    for (i, track) in tracks.iter().enumerate() {
-                        let play = || Action::PlayTracks(tracks.clone(), i);
-                        track_row(
-                            app,
-                            ui,
-                            track,
-                            "",
-                            true,
-                            true,
-                            &play,
-                            RowExtra::Plain,
-                            Row {
-                                list: &format!("search {query}"),
-                                index: i,
-                                at: &|k| tracks[k].clone(),
-                            },
-                            actions,
-                        );
-                    }
-                }
-                (Load::Failed(e), None) => {
-                    ui.label(
-                        egui::RichText::new(format!("Search failed: {e}")).color(theme::DANGER),
+            (_, Some(tracks)) => {
+                for (i, track) in tracks.iter().enumerate() {
+                    let play = || Action::PlayTracks(tracks.clone(), i);
+                    track_row(
+                        app,
+                        ui,
+                        track,
+                        "",
+                        true,
+                        true,
+                        &play,
+                        RowExtra::Plain,
+                        Row {
+                            list: &format!("search {query}"),
+                            index: i,
+                            at: &|k| tracks[k].clone(),
+                        },
+                        actions,
                     );
                 }
-                _ => {
-                    ui.spinner();
-                }
             }
-            ui.add_space(30.0);
-        });
+            (Load::Failed(e), None) => {
+                ui.label(egui::RichText::new(format!("Search failed: {e}")).color(theme::DANGER));
+            }
+            _ => {
+                ui.spinner();
+            }
+        }
+        ui.add_space(30.0);
+    });
 }
 
-/// Genre and decade filters above the results.
+const MORE_ARTISTS: &str = "More artists";
+const ARTISTS: &str = "Artists";
+const ALBUMS: &str = "Albums";
+
+/// The artist that was searched for as a profile, the others as tiles.
+fn found_artists(
+    app: &mut App,
+    ui: &mut Ui,
+    query: &str,
+    artists: &[Artist],
+    actions: &mut Vec<Action>,
+) {
+    let query = fold(query);
+    // Songs and albums share words with artists; only a name that holds the
+    // whole query, or the only one found, is taken for the one meant.
+    let meant = artists.len() == 1 || fold(&artists[0].name).contains(&query);
+    let mut rest = artists;
+    if meant {
+        let name = &artists[0].name;
+        let albums = albums_by(app, name);
+        let side: Vec<Side> = albums
+            .iter()
+            .take(12)
+            .map(|a| Side {
+                title: a.title.clone(),
+                cover: a.cover.clone(),
+                to: View::Album(a.clone()),
+            })
+            .collect();
+        profile(app, ui, name, &albums, &side, actions);
+        ui.add_space(super::home::SECTION);
+        rest = &artists[1..];
+    }
+    if rest.is_empty() {
+        return;
+    }
+    let source = app.current_source().id.clone();
+    let playlists = app.editable_playlists(&source);
+    super::home::shelf(
+        app,
+        ui,
+        if meant { MORE_ARTISTS } else { ARTISTS },
+        rest.len(),
+        &mut |app, ui, i, size, actions| {
+            let artist = &rest[i];
+            let portrait = Portrait {
+                source: &source,
+                name: &artist.name,
+                cover: artist.cover.as_deref(),
+                sub: &format!(
+                    "{} {}",
+                    artist.album_count,
+                    plural(artist.album_count, "album")
+                ),
+                extra: artist.genre.as_deref().unwrap_or_default(),
+            };
+            artist_tile(app, ui, &portrait, size, false, &playlists, actions);
+        },
+        actions,
+    );
+}
+
+/// A song as a tile; `small` leaves out the glass.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn track_tile(
+    app: &mut App,
+    ui: &mut Ui,
+    track: &Track,
+    size: f32,
+    small: bool,
+    play: &dyn Fn() -> Action,
+    row: Row,
+    actions: &mut Vec<Action>,
+) {
+    let accent = app.accent;
+    let on = app.likes_track(track);
+    let selecting = app.selection.active(row.list);
+    let selected = app.selection.has(row.list, row.index);
+    let current = app
+        .snap
+        .current()
+        .is_some_and(|c| c.id == track.id && c.source == track.source);
+    let face = Face {
+        title: &track.title,
+        sub: &track.artist,
+        extra: &track.album,
+        liked: Some(on),
+        playing: current.then_some(app.snap.state == PlayState::Playing),
+        selected: selecting.then_some(selected),
+        ..Default::default()
+    };
+    let hit = cards::tile(ui, accent, size, small, &face, &mut |ui, rect, radius| {
+        let tex = app.covers.get(&track.source, track.cover.as_deref(), false);
+        widgets::cover(ui, rect, tex, &track.album, radius);
+    });
+    let Some(hit) = hit else {
+        return;
+    };
+    let modifiers = ui.input(|i| i.modifiers);
+    if hit.play.clicked() {
+        actions.push(play());
+    } else if hit.heart.as_ref().is_some_and(|h| h.clicked()) {
+        actions.push(Action::Like(Favourite::Track(Box::new(track.clone())), !on));
+    } else if hit.open.clicked() {
+        if modifiers.shift {
+            app.selection.extend(row.list, row.index, row.at);
+        } else if modifiers.command || selecting {
+            app.selection.toggle(row.list, row.index, track.clone());
+        } else {
+            actions.push(play());
+        }
+    }
+    let mut select = false;
+    hit.menu(|ui| {
+        track_menu(ui, app, track, play, &RowExtra::Plain, actions);
+        let label = if selected { "Deselect" } else { "Select" };
+        if ui.button(label).clicked() {
+            select = true;
+            ui.close();
+        }
+    });
+    if select {
+        app.selection.toggle(row.list, row.index, track.clone());
+    }
+}
+
 fn search_filters(app: &mut App, ui: &mut Ui) {
     let accent = app.accent;
     let genres = app.current_source().genres.clone();

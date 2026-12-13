@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use egui::{Align, CornerRadius, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
 
+use super::cards;
 use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
 use super::views::{self, Row, RowExtra};
 use super::widgets::{self, PillStyle};
 use super::{Action, App, Dialog, Edit, Intent, Load, Pick, SongSort, plural};
+use crate::config::Look;
 use crate::mix::Seed;
 use crate::model::{Matcher, Playlist, Track, fold, format_length, sort_key};
 
@@ -94,22 +96,34 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if sort == SongSort::Added && !matches!(songs, Ok(None)) && !has_added {
         sort = SongSort::Artist;
     }
+    let mut look = app.config.songs_look;
+    let all = [
+        (SongSort::Title, "Title"),
+        (SongSort::Artist, "Artist"),
+        (SongSort::Album, "Album"),
+        (SongSort::Year, "Year"),
+        (SongSort::Added, "Recently added"),
+    ];
+    let all = &all[..if has_added { 5 } else { 4 }];
+    let labels: Vec<&str> = all.iter().map(|(_, label)| *label).collect();
+    let fits = cards::chips_fit(ui, &labels);
+    let mut chips = |ui: &mut Ui, (s, label): &(SongSort, &str)| {
+        if widgets::chip(ui, label, sort == *s, accent).clicked() {
+            sort = *s;
+        }
+    };
     views::header(app, ui, "Songs", &detail, actions, |ui| {
-        for (s, label) in [
-            (SongSort::Added, "Recently added"),
-            (SongSort::Year, "Year"),
-            (SongSort::Album, "Album"),
-            (SongSort::Artist, "Artist"),
-            (SongSort::Title, "Title"),
-        ] {
-            if s == SongSort::Added && !has_added {
-                continue;
-            }
-            if widgets::chip(ui, label, sort == s, accent).clicked() {
-                sort = s;
-            }
+        look = cards::layout_switch(ui, accent, look).unwrap_or(look);
+        if fits {
+            ui.add_space(8.0);
+            all.iter().rev().for_each(|s| chips(ui, s));
         }
     });
+    if !fits {
+        ui.horizontal_wrapped(|ui| all.iter().for_each(|s| chips(ui, s)));
+        ui.add_space(14.0);
+    }
+    app.set_look(|c| &mut c.songs_look, look);
     app.song_sort = sort;
 
     let songs = match songs {
@@ -191,6 +205,28 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.label(egui::RichText::new("No song matches the filter.").color(DIM));
         return;
     }
+    let play = |i: usize| {
+        let end = (i + PLAY_WINDOW).min(order.len());
+        let tracks = order[i..end]
+            .iter()
+            .map(|&k| songs[k as usize].clone())
+            .collect();
+        Action::PlayTracks(tracks, 0)
+    };
+    let at = |k: usize| songs[order[k] as usize].clone();
+    let row = |index: usize| Row {
+        list: &list,
+        index,
+        at: &at,
+    };
+    if look != Look::List {
+        let small = look == Look::Small;
+        cards::grid(ui, "song-tiles", order.len(), small, |ui, i, size| {
+            let track = &songs[order[i] as usize];
+            views::track_tile(app, ui, track, size, small, &|| play(i), row(i), actions);
+        });
+        return;
+    }
     egui::ScrollArea::vertical()
         .id_salt("songs")
         .auto_shrink([false, false])
@@ -198,14 +234,6 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in range {
                 let track = &songs[order[i] as usize];
-                let play = || {
-                    let end = (i + PLAY_WINDOW).min(order.len());
-                    let tracks = order[i..end]
-                        .iter()
-                        .map(|&k| songs[k as usize].clone())
-                        .collect();
-                    Action::PlayTracks(tracks, 0)
-                };
                 views::track_row(
                     app,
                     ui,
@@ -213,13 +241,9 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     "",
                     true,
                     true,
-                    &play,
+                    &|| play(i),
                     RowExtra::Plain,
-                    Row {
-                        list: &list,
-                        index: i,
-                        at: &|k| songs[order[k] as usize].clone(),
-                    },
+                    row(i),
                     actions,
                 );
             }

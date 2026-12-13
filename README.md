@@ -4,15 +4,19 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 
 ![Home](docs/home.png)
 
-| Albums | Automatic playlist |
+| Albums | Albums as a list |
 |---|---|
-| ![Albums](docs/albums.png) | ![Automatic playlist](docs/automatic-playlist.png) |
+| ![Albums](docs/albums.png) | ![Albums as a list](docs/albums-list.png) |
+| **Search** | **Artists, small tiles** |
+| ![Search](docs/search.png) | ![Artists](docs/artists.png) |
 | **Now playing** | **Album** |
 | ![Now playing](docs/now-playing.png) | ![Album](docs/album.png) |
 | **Lyrics** | **Equalizer** |
 | ![Lyrics](docs/lyrics.png) | ![Equalizer](docs/equalizer.png) |
 | **Playlist** | **Auto DJ** |
 | ![Playlist](docs/playlist.png) | ![Auto DJ](docs/auto-dj.png) |
+| **Automatic playlist** | |
+| ![Automatic playlist](docs/automatic-playlist.png) | |
 
 ## Features
 
@@ -30,7 +34,8 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | Selection | Several tracks at once with Ctrl or Shift: play, queue, add to a playlist, favourite |
 | Songs | All tracks of a source, sorted by title, artist, album, year or date added, with a filter |
 | Auto DJ | Fills the queue from the whole library, a genre, a decade, an artist or a track; no repeats, artists spread out |
-| Search | Typo-tolerant, ignores accents; filter by genre and decade, browse by genre |
+| Views | Songs, albums and artists as tiles, small tiles or a list |
+| Search | Typo-tolerant, ignores accents; artists with profile, albums and songs; filter by genre and decade, browse by genre |
 | Details | Format, bit depth, sample rate, bitrate, genre, MusicBrainz recording id |
 | Desktop | MPRIS (media keys, Plasma widgets), single instance, `--toggle` / `--next` / `--previous` |
 | Library | Parallel, incremental scan; covers from tags or folder images, cached on disk |

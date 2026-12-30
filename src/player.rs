@@ -459,7 +459,7 @@ impl Controller {
         self.save();
         self.silence();
         self.player.pause();
-        self.history.save();
+        self.history.flush();
         self.mpris = None;
         if let Ok(mut s) = self.shared.lock() {
             s.stopped = true;

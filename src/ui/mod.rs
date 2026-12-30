@@ -111,11 +111,117 @@ pub enum Pick {
 }
 
 /// A change to a playlist made on its page.
+#[derive(Clone)]
 pub enum Edit {
     Rename(String),
     Remove(usize),
     RemoveAll(Vec<usize>),
     Move(usize, usize),
+    Restore(Arc<Vec<Track>>),
+}
+
+impl Edit {
+    fn apply(&self, tracks: &mut Vec<Track>) -> bool {
+        match *self {
+            Self::Restore(ref original) => tracks.clone_from(original),
+            Self::Remove(i) if i < tracks.len() => {
+                tracks.remove(i);
+            }
+            Self::RemoveAll(ref rows) => {
+                let mut i = 0;
+                tracks.retain(|_| {
+                    i += 1;
+                    !rows.contains(&(i - 1))
+                });
+            }
+            Self::Move(from, to) if from < tracks.len() && from != to => {
+                let track = tracks.remove(from);
+                tracks.insert(to.min(tracks.len()), track);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_latest(&self, shown: &[Track], latest: Vec<Track>) -> Result<Vec<Track>, String> {
+        self.apply_checked(shown, latest, false)
+    }
+
+    fn apply_checked(
+        &self,
+        shown: &[Track],
+        mut latest: Vec<Track>,
+        retry: bool,
+    ) -> Result<Vec<Track>, String> {
+        // A server can apply an undo and lose its response. Do not insert
+        // the restored entries a second time on retry.
+        if retry
+            && let Self::Restore(original) = self
+            && original.len() > shown.len()
+            && latest.len() >= original.len()
+            && original.iter().zip(&latest).all(|(a, b)| a.id == b.id)
+        {
+            return Ok(latest);
+        }
+        // Appends do not change row positions. Other changes can invalidate
+        // indices, especially when the same song appears more than once.
+        if latest.len() < shown.len() || shown.iter().zip(&latest).any(|(a, b)| a.id != b.id) {
+            return Err("the playlist changed elsewhere. Reload and try again".into());
+        }
+        let appended = latest.split_off(shown.len());
+        self.apply(&mut latest);
+        latest.extend(appended);
+        Ok(latest)
+    }
+}
+
+/// Keep the exact pre-edit order, including repeated tracks. Undo and retry
+/// both pass through the same conflict check as a normal edit.
+struct PlaylistChange {
+    before: Arc<Vec<Track>>,
+    edit: Edit,
+    started: Instant,
+    error: Option<String>,
+}
+
+impl PlaylistChange {
+    fn message(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("Could not save: {error}");
+        }
+        match &self.edit {
+            Edit::Move(i, _) => format!("“{}” moved", self.before[*i].title),
+            Edit::Remove(i) => format!("“{}” removed", self.before[*i].title),
+            Edit::RemoveAll(rows) => format!("{} tracks removed", rows.len()),
+            Edit::Restore(_) => "Change undone".into(),
+            Edit::Rename(_) => unreachable!(),
+        }
+    }
+
+    fn next(&self) -> (Arc<Vec<Track>>, Edit) {
+        if self.error.is_some() {
+            return (self.before.clone(), self.edit.clone());
+        }
+        let mut after = self.before.as_ref().clone();
+        self.edit.apply(&mut after);
+        (Arc::new(after), Edit::Restore(self.before.clone()))
+    }
+
+    fn previous_row(&self, row: usize) -> usize {
+        match &self.edit {
+            Edit::Move(from, to) if row == *to => *from,
+            Edit::Move(from, to) if (*from..*to).contains(&row) => row + 1,
+            Edit::Move(from, to) if row > *to && row <= *from => row - 1,
+            Edit::Remove(at) if row >= *at => row + 1,
+            _ => row,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingPlaylist {
+    writes: usize,
+    renaming: bool,
 }
 
 /// A small window waiting for an answer.
@@ -182,6 +288,7 @@ pub enum Action {
     AddToPlaylist(Option<Playlist>, Pick),
     CreatePlaylist(String, String, Pick),
     EditPlaylist(Playlist, Edit),
+    UndoOrRetry(Playlist),
     DeletePlaylist(Playlist),
     PlayPlaylist(Playlist, Intent),
     Ask(Dialog),
@@ -387,6 +494,8 @@ pub struct App {
     pub playlist_tracks: HashMap<(String, String), Load<Arc<Vec<Track>>>>,
     /// Playlist changes run one after another on their own thread, so two
     /// quick additions cannot overwrite each other.
+    pending_playlists: HashMap<(String, String), PendingPlaylist>,
+    playlist_changes: HashMap<(String, String), PlaylistChange>,
     ops: Sender<Op>,
     pub dj: Option<Dj>,
     dj_generation: u64,
@@ -517,6 +626,8 @@ impl App {
             song_order: None,
             playlists: HashMap::new(),
             playlist_tracks: HashMap::new(),
+            pending_playlists: HashMap::new(),
+            playlist_changes: HashMap::new(),
             ops,
             dj: None,
             dj_generation: 0,
@@ -636,7 +747,7 @@ impl App {
         if !matches!(self.playlists.get(&id), Some(Load::Ready(_))) {
             self.playlists.insert(id.clone(), Load::Loading);
         }
-        self.spawn(move || Job::Playlists {
+        self.run_op(move || Job::Playlists {
             result: backend.playlists(),
             source: id,
         });
@@ -687,7 +798,7 @@ impl App {
             self.playlist_tracks.insert(key.clone(), Load::Loading);
         }
         let (source, id) = key;
-        self.spawn(move || Job::PlaylistTracks {
+        self.run_op(move || Job::PlaylistTracks {
             result: backend.playlist_tracks(&id),
             source,
             id,
@@ -966,7 +1077,16 @@ impl App {
                 }
             }
             Action::CreatePlaylist(source, name, pick) => self.create_playlist(source, name, pick),
-            Action::EditPlaylist(playlist, edit) => self.edit_playlist(playlist, edit),
+            Action::EditPlaylist(playlist, edit) => self.edit_playlist(playlist, edit, None),
+            Action::UndoOrRetry(playlist) => {
+                let key = (playlist.source.clone(), playlist.id.clone());
+                if !self.pending_playlists.contains_key(&key)
+                    && let Some(change) = self.playlist_changes.get(&key)
+                {
+                    let (before, edit) = change.next();
+                    self.edit_playlist(playlist, edit, Some(before));
+                }
+            }
             Action::DeletePlaylist(playlist) => self.delete_playlist(playlist),
             Action::PlayPlaylist(playlist, intent) => {
                 self.request_playlist(&playlist, Some(intent))
@@ -1067,11 +1187,30 @@ impl App {
         });
     }
 
+    fn begin_playlist_write(&mut self, playlist: &Playlist, rename: bool) -> bool {
+        let pending = self
+            .pending_playlists
+            .entry((playlist.source.clone(), playlist.id.clone()))
+            .or_default();
+        if pending.renaming {
+            self.notify("Wait for the playlist rename to finish.".into(), true);
+            return false;
+        }
+        self.playlist_changes
+            .remove(&(playlist.source.clone(), playlist.id.clone()));
+        pending.writes += 1;
+        pending.renaming = rename;
+        true
+    }
+
     fn add_to_playlist(&mut self, playlist: Playlist, pick: Pick) {
         let Some(backend) = self.registry.get(&playlist.source) else {
             self.notify("This source is not connected.".into(), true);
             return;
         };
+        if !self.begin_playlist_write(&playlist, false) {
+            return;
+        }
         let source = playlist.source.clone();
         self.run_op(move || {
             let mut note = None;
@@ -1110,72 +1249,67 @@ impl App {
         });
     }
 
-    fn edit_playlist(&mut self, playlist: Playlist, edit: Edit) {
+    fn edit_playlist(&mut self, playlist: Playlist, edit: Edit, base: Option<Arc<Vec<Track>>>) {
+        let Some(backend) = self.registry.get(&playlist.source) else {
+            return;
+        };
         let key = (playlist.source.clone(), playlist.id.clone());
-        let Some(Load::Ready(current)) = self.playlist_tracks.get(&key) else {
-            if let Edit::Rename(name) = edit {
-                // Renaming does not need the tracks loaded first.
-                return self.rename_unloaded(playlist, name);
+        let retry = base.is_some()
+            && self
+                .playlist_changes
+                .get(&key)
+                .is_some_and(|c| c.error.is_some());
+        let shown = match &edit {
+            Edit::Rename(name) => {
+                if name.trim().is_empty() || name.trim() == playlist.name {
+                    return;
+                }
+                None
             }
-            return;
+            _ => {
+                let Some(current) =
+                    base.or_else(|| self.playlist_tracks.get(&key)?.ready().cloned())
+                else {
+                    return;
+                };
+                let mut preview = current.as_ref().clone();
+                if !edit.apply(&mut preview) {
+                    return;
+                }
+                Some((current, preview))
+            }
         };
-        let mut tracks = current.as_ref().clone();
-        let mut name = playlist.name.clone();
-        match edit {
-            Edit::Rename(new) => {
-                let new = new.trim();
-                if new.is_empty() || new == name {
-                    return;
-                }
-                name = new.to_string();
-            }
-            Edit::Remove(i) => {
-                if i >= tracks.len() {
-                    return;
-                }
-                tracks.remove(i);
-            }
-            Edit::RemoveAll(rows) => {
-                let mut i = 0;
-                tracks.retain(|_| {
-                    i += 1;
-                    !rows.contains(&(i - 1))
-                });
-            }
-            Edit::Move(from, to) => {
-                if from >= tracks.len() || from == to {
-                    return;
-                }
-                let t = tracks.remove(from);
-                tracks.insert(to.min(tracks.len()), t);
-            }
+        if !self.begin_playlist_write(&playlist, shown.is_none()) {
+            return;
         }
-        // Shown at once; the source catches up in the background.
-        self.playlist_tracks
-            .insert(key, Load::Ready(Arc::new(tracks.clone())));
-        let Some(backend) = self.registry.get(&playlist.source) else {
-            return;
-        };
-        let source = playlist.source.clone();
-        self.run_op(move || Job::PlaylistSaved {
-            result: backend
-                .save_playlist(Some(&playlist.id), &name, &tracks)
-                .map(|p| (p, tracks)),
-            source,
-            previous: Some(playlist.id.clone()),
-            note: None,
-            open: false,
+        let shown = shown.map(|(current, preview)| {
+            self.selection = Default::default();
+            self.playlist_changes.insert(
+                key.clone(),
+                PlaylistChange {
+                    before: current.clone(),
+                    edit: edit.clone(),
+                    started: Instant::now(),
+                    error: None,
+                },
+            );
+            self.playlist_tracks
+                .insert(key, Load::Ready(Arc::new(preview)));
+            current
         });
-    }
-
-    fn rename_unloaded(&mut self, playlist: Playlist, name: String) {
-        let Some(backend) = self.registry.get(&playlist.source) else {
-            return;
-        };
         let source = playlist.source.clone();
         self.run_op(move || {
             let result = backend.playlist_tracks(&playlist.id).and_then(|tracks| {
-                let saved = backend.save_playlist(Some(&playlist.id), name.trim(), &tracks)?;
+                let tracks = match shown {
+                    Some(shown) if retry => edit.apply_checked(&shown, tracks, true)?,
+                    Some(shown) => edit.on_latest(&shown, tracks)?,
+                    None => tracks,
+                };
+                let name = match &edit {
+                    Edit::Rename(name) => name.trim(),
+                    _ => &playlist.name,
+                };
+                let saved = backend.save_playlist(Some(&playlist.id), name, &tracks)?;
                 Ok((saved, tracks))
             });
             Job::PlaylistSaved {
@@ -1192,6 +1326,14 @@ impl App {
         let Some(backend) = self.registry.get(&playlist.source) else {
             return;
         };
+        if self
+            .pending_playlists
+            .get(&(playlist.source.clone(), playlist.id.clone()))
+            .is_some_and(|p| p.renaming)
+        {
+            self.notify("Wait for the playlist rename to finish.".into(), true);
+            return;
+        }
         if self.view == View::Playlist(playlist.clone()) {
             self.apply(Action::Back);
         }
@@ -1422,24 +1564,33 @@ impl App {
                     id,
                     result,
                     intent,
-                } => match result {
-                    Ok(tracks) => {
-                        if let Some(intent) = intent {
-                            if tracks.is_empty() {
-                                self.notify("The playlist is empty.".into(), false);
+                } => {
+                    let pending = self
+                        .pending_playlists
+                        .contains_key(&(source.clone(), id.clone()));
+                    match result {
+                        Ok(tracks) => {
+                            if let Some(intent) = intent {
+                                if tracks.is_empty() {
+                                    self.notify("The playlist is empty.".into(), false);
+                                }
+                                self.queue_tracks(tracks.clone(), intent);
                             }
-                            self.queue_tracks(tracks.clone(), intent);
+                            if !pending {
+                                self.playlist_tracks
+                                    .insert((source, id), Load::Ready(Arc::new(tracks)));
+                            }
                         }
-                        self.playlist_tracks
-                            .insert((source, id), Load::Ready(Arc::new(tracks)));
-                    }
-                    Err(e) => {
-                        if intent.is_some() {
-                            self.notify(format!("Could not load the playlist: {e}"), true);
+                        Err(e) => {
+                            if intent.is_some() {
+                                self.notify(format!("Could not load the playlist: {e}"), true);
+                            }
+                            if !pending {
+                                self.playlist_tracks.insert((source, id), Load::Failed(e));
+                            }
                         }
-                        self.playlist_tracks.insert((source, id), Load::Failed(e));
                     }
-                },
+                }
                 Job::PlaylistSaved {
                     source,
                     previous,
@@ -1455,6 +1606,7 @@ impl App {
                 } => {
                     match result {
                         Ok(()) => {
+                            self.playlist_changes.remove(&(source.clone(), id.clone()));
                             self.playlist_tracks.remove(&(source.clone(), id));
                             self.notify(format!("Deleted “{name}”"), false);
                         }
@@ -1483,6 +1635,31 @@ impl App {
         note: Option<String>,
         open: bool,
     ) {
+        // The worker returns writes in FIFO order. Only the last reply
+        // may replace the optimistic preview or trigger a reload.
+        if let Some(id) = &previous {
+            let key = (source.clone(), id.clone());
+            if let Some(pending) = self.pending_playlists.get_mut(&key) {
+                pending.writes -= 1;
+                if pending.writes > 0 {
+                    match result {
+                        Err(e) => {
+                            self.notify(format!("The playlist could not be saved: {e}"), true)
+                        }
+                        Ok(_) => {
+                            if let Some(note) = note {
+                                self.notify(note, false);
+                            }
+                        }
+                    }
+                    return;
+                }
+                self.pending_playlists.remove(&key);
+                if let Some(change) = self.playlist_changes.get_mut(&key) {
+                    change.error = result.as_ref().err().cloned();
+                }
+            }
+        }
         match result {
             Ok((playlist, tracks)) => {
                 if let Some(old) = &previous
@@ -1509,12 +1686,18 @@ impl App {
                 }
             }
             Err(e) => {
-                self.notify(format!("The playlist could not be saved: {e}"), true);
+                let inline = matches!(&self.view, View::Playlist(p)
+                    if p.source == source && Some(&p.id) == previous.as_ref()
+                    && self.playlist_changes.contains_key(&(source.clone(),p.id.clone())));
+                if !inline {
+                    self.notify(format!("The playlist could not be saved: {e}"), true);
+                }
                 // Show what the source really has.
                 if let Some(id) = previous {
                     self.playlist_tracks.remove(&(source.clone(), id.clone()));
                     if let View::Playlist(p) = self.view.clone()
                         && p.id == id
+                        && p.source == source
                     {
                         self.request_playlist(&p, None);
                     }
@@ -1679,6 +1862,7 @@ impl App {
         self.covers.forget_source(id);
         self.tracks.retain(|(source, _), _| source != id);
         self.playlist_tracks.retain(|(source, _), _| source != id);
+        self.playlist_changes.retain(|(source, _), _| source != id);
         self.playlists.remove(id);
         self.songs.remove(id);
         self.liked.remove(id);
@@ -2385,6 +2569,56 @@ fn artist_rank(wanted: &str, artist: &Artist, score: u32) -> (bool, bool, u32, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn songs(ids: &str) -> Vec<Track> {
+        ids.chars()
+            .map(|id| Track {
+                id: id.to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn undo_preserves_appends_and_retry_checks_the_original_rows() {
+        let mut change = PlaylistChange {
+            before: Arc::new(songs("abba")),
+            edit: Edit::RemoveAll(vec![1, 3]),
+            error: None,
+            started: Instant::now(),
+        };
+        let (after, undo) = change.next();
+        let restored = undo.on_latest(&after, songs("abc")).unwrap();
+        assert_eq!(
+            restored.iter().map(|t| t.id.as_str()).collect::<String>(),
+            "abbac"
+        );
+        assert!(undo.on_latest(&after, songs("ba")).is_err());
+        assert_eq!(undo.apply_checked(&after, restored, true).unwrap().len(), 5);
+        change.error = Some("offline".into());
+        let (before, retry) = change.next();
+        assert!(retry.on_latest(&before, songs("ab")).is_err());
+        assert_eq!(retry.on_latest(&before, songs("abba")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn queued_edits_preserve_unseen_appends() {
+        let mut shown = songs("aba");
+        let mut latest = songs("abcd");
+        assert!(Edit::Remove(1).on_latest(&shown, latest.clone()).is_err());
+        latest = songs("abacd");
+        for edit in [Edit::Move(0, 2), Edit::Remove(1), Edit::RemoveAll(vec![0])] {
+            latest = edit.on_latest(&shown, latest).unwrap();
+            assert!(edit.apply(&mut shown));
+            assert!(
+                latest
+                    .iter()
+                    .map(|t| &t.id)
+                    .eq(shown.iter().chain(&songs("cd")).map(|t| &t.id))
+            );
+        }
+        assert!(Edit::Remove(0).on_latest(&shown, vec![]).is_err());
+    }
 
     #[test]
     fn the_artist_searched_for_comes_first() {

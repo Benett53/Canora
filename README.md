@@ -29,7 +29,7 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | Playback | Gapless or crossfade (2–12 s), equal loudness (ReplayGain, otherwise measured for local files), sleep timer, queue reordered by dragging and saved between sessions, shuffle, repeat, server-side transcoding (MP3 320/160 kbit/s), unplayable tracks are skipped |
 | Equalizer | 10 bands (31 Hz – 16 kHz), presets, soft clipping instead of distortion |
 | Lyrics | Synced and plain: `.lrc` files next to the music, lyrics tags, OpenSubsonic (Navidrome) and Jellyfin |
-| Playlists | Create, rename, reorder, delete; local playlists as `.m3u8`, server playlists on Subsonic and Jellyfin (10.9 or newer for editing) |
+| Playlists | Create, rename, reorder and delete. Undo a move or removal and retry failed edits. Local playlists as `.m3u8`, server playlists on Subsonic and Jellyfin (10.9 or newer for editing) |
 | Automatic playlists | Filled by rules: genre, artist, years, date added, how often played, favourites |
 | Selection | Several tracks at once with Ctrl or Shift: play, queue, add to a playlist, favourite |
 | Songs | All tracks of a source, sorted by title, artist, album, year or date added, with a filter |

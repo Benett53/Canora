@@ -530,10 +530,8 @@ impl App {
     pub(super) fn remove_selected(&mut self) {
         if let View::Playlist(playlist) = self.view.clone() {
             let rows: Vec<usize> = self.selection.rows.keys().copied().collect();
-            let n = rows.len();
             self.selection.rows.clear();
             self.apply(Action::EditPlaylist(playlist, Edit::RemoveAll(rows)));
-            self.notify(format!("{n} {} removed", plural(n, "track")), false);
         }
     }
 

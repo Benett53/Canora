@@ -6,6 +6,7 @@ use std::sync::Arc;
 use egui::{Align, CornerRadius, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::cards::{self, GAP};
+use super::glass;
 use super::home::{SECTION, section_title};
 use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
@@ -250,6 +251,10 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &mut Vec<Action>) {
     let accent = app.accent;
     let key = (playlist.source.clone(), playlist.id.clone());
+    let saving = app.pending_playlists.contains_key(&key);
+    let change = app.playlist_changes.get(&key);
+    let failed = change.is_some_and(|c| c.error.is_some());
+    let changed = change.is_some();
     let tracks = match app.playlist_tracks.get(&key) {
         Some(Load::Ready(t)) => Ok(Some(t.clone())),
         Some(Load::Failed(e)) => Err(e.clone()),
@@ -308,11 +313,32 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
             if !playlist.editable {
                 meta.push("shared with you".into());
             }
-            ui.label(
-                egui::RichText::new(meta.join("  ·  "))
-                    .font(theme::sans(13.0))
-                    .color(DIM),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(meta.join("  ·  "))
+                        .font(theme::sans(13.0))
+                        .color(DIM),
+                );
+                if saving || changed {
+                    let (status, color) = if saving {
+                        ("Saving…", accent)
+                    } else if failed {
+                        ("Not saved", theme::DANGER)
+                    } else {
+                        ("Saved", accent)
+                    };
+                    ui.label(egui::RichText::new("·").color(FAINT));
+                    if !saving && !failed {
+                        let (check, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        icons::paint(ui.painter(), check, Icon::Check, color);
+                    }
+                    ui.label(
+                        egui::RichText::new(status)
+                            .font(theme::medium(13.0))
+                            .color(color),
+                    );
+                }
+            });
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -351,7 +377,51 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
             });
         });
     });
-    ui.add_space(24.0);
+    ui.add_space(12.0);
+    if let Some(change) = app.playlist_changes.get(&key) {
+        let (bar, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+        glass::pane(
+            ui,
+            bar,
+            12.0,
+            glass::Tone {
+                hover: 0.35,
+                tint: 0.12,
+                ..Default::default()
+            },
+        );
+        let message = change.message();
+        let actionable = !saving && (failed || !matches!(change.edit, Edit::Restore(_)));
+        let text = ui.painter().layout_job(theme::line_job(
+            &message,
+            theme::medium(14.0),
+            if failed { theme::DANGER } else { TEXT },
+            bar.width() - if actionable { 140.0 } else { 32.0 },
+        ));
+        ui.painter().galley(
+            pos2(bar.left() + 16.0, bar.center().y - text.size().y * 0.5),
+            text,
+            TEXT,
+        );
+        response.on_hover_text(message);
+        if actionable {
+            let (label, icon) = if failed {
+                ("Retry", Icon::Refresh)
+            } else {
+                ("Undo", Icon::Undo)
+            };
+            let mut buttons = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar.shrink(8.0))
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            if widgets::pill(&mut buttons, label, Some(icon), PillStyle::Soft, accent).clicked() {
+                actions.push(Action::UndoOrRetry(playlist.clone()));
+            }
+        }
+        ui.add_space(6.0);
+    }
 
     let tracks = match tracks {
         Ok(Some(t)) => t,

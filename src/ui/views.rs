@@ -1669,6 +1669,51 @@ pub(super) fn track_row(
     // The cover lines up with the page, the highlight reaches beyond it.
     let outside = show_album && !matches!(extra, RowExtra::Playlist(..));
     let rect = rect.expand2(vec2(if outside { 12.0 } else { 0.0 }, 0.0));
+    let rect = if let RowExtra::Playlist(playlist, index) = &extra {
+        let key = (playlist.source.clone(), playlist.id.clone());
+        let offset = app
+            .playlist_changes
+            .get(&key)
+            .filter(|c| c.error.is_none())
+            .map_or(0.0, |change| {
+                let remaining = 1.0 - widgets::since(ui.ctx(), change.started, 0.225);
+                (change.previous_row(*index) as f32 - *index as f32) * height * remaining
+            });
+        let mut row_rect = rect.translate(vec2(0.0, offset));
+        row_rect.max.x -= 66.0;
+        if ui.is_rect_visible(row_rect) {
+            let button = |icon, x, hint| {
+                widgets::overlay_button(
+                    ui,
+                    Rect::from_center_size(
+                        pos2(row_rect.right() + x, row_rect.center().y),
+                        Vec2::splat(32.0),
+                    ),
+                    response.id.with(icon as u8),
+                    icon,
+                    0.82,
+                    Color32::TRANSPARENT,
+                    hint,
+                )
+                .clicked()
+            };
+            if *index > 0 && button(Icon::Up, 16.0, "Move up") {
+                actions.push(Action::EditPlaylist(
+                    (*playlist).clone(),
+                    super::Edit::Move(*index, *index - 1),
+                ));
+            }
+            if button(Icon::Minus, 50.0, "Remove from playlist") {
+                actions.push(Action::EditPlaylist(
+                    (*playlist).clone(),
+                    super::Edit::Remove(*index),
+                ));
+            }
+        }
+        row_rect
+    } else {
+        rect
+    };
     let response = ui.interact(rect, response.id.with("row"), Sense::click());
     let selecting = app.selection.active(row.list);
     let modifiers = ui.input(|i| i.modifiers);

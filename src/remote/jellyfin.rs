@@ -174,6 +174,34 @@ pub fn login(
     Ok((auth.user.id, auth.access_token))
 }
 
+fn favourite_items(mut fetch: impl FnMut(&str) -> Result<Items>) -> Result<Vec<Item>> {
+    const PAGE: usize = 1000;
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut start = 0;
+    loop {
+        let page = fetch(&format!(
+            "IncludeItemTypes=Audio,MusicAlbum&Filters=IsFavorite&SortBy=SortName\
+             &Fields=ChildCount,{TRACK_FIELDS}&StartIndex={start}&Limit={PAGE}"
+        ))?;
+        let count = page.items.len();
+        let before = items.len();
+        start += count;
+        items.extend(
+            page.items
+                .into_iter()
+                .filter(|item| seen.insert(item.id.clone())),
+        );
+        if items.len() == before
+            || (page.total_record_count > 0 && start >= page.total_record_count)
+            || (page.total_record_count == 0 && count < PAGE)
+        {
+            break;
+        }
+    }
+    Ok(items)
+}
+
 impl Jellyfin {
     pub fn new(source: &str, base: &str, user_id: &str, token: &str, device_id: &str) -> Self {
         Self {
@@ -483,12 +511,28 @@ impl Backend for Jellyfin {
     }
 
     fn playlist_tracks(&self, id: &str) -> Result<Vec<Track>> {
-        let items: Items = source::read_json(self.get(&format!(
-            "/Playlists/{}/Items?userId={}&Fields={TRACK_FIELDS}",
-            encode(id),
-            encode(&self.user_id)
-        ))?)?;
-        Ok(items.items.into_iter().map(|i| self.track(i)).collect())
+        let mut tracks = Vec::new();
+        loop {
+            let page: Items = source::read_json(self.get(&format!(
+                "/Playlists/{}/Items?userId={}&Fields={TRACK_FIELDS}&StartIndex={}&Limit=1000",
+                encode(id),
+                encode(&self.user_id),
+                tracks.len()
+            ))?)?;
+            let total = page.total_record_count;
+            let count = page.items.len();
+            // The save endpoint replaces all entries. Never edit a partial list.
+            if (count == 0 && tracks.len() < total)
+                || (total > 0 && tracks.len() + count > total)
+                || (total == 0 && (count >= 1000 || !tracks.is_empty()))
+            {
+                return Err("the server returned an incomplete playlist".into());
+            }
+            tracks.extend(page.items.into_iter().map(|item| self.track(item)));
+            if tracks.len() >= total {
+                return Ok(tracks);
+            }
+        }
     }
 
     fn save_playlist(&self, id: Option<&str>, name: &str, tracks: &[Track]) -> Result<Playlist> {
@@ -541,12 +585,8 @@ impl Backend for Jellyfin {
     }
 
     fn liked(&self) -> Result<Liked> {
-        let items = self.items(&format!(
-            "IncludeItemTypes=Audio,MusicAlbum&Filters=IsFavorite&SortBy=SortName\
-             &Fields=ChildCount,{TRACK_FIELDS}&Limit=5000"
-        ))?;
         let mut liked = Liked::default();
-        for item in items.items {
+        for item in favourite_items(|query| self.items(query))? {
             if item.kind == "MusicAlbum" {
                 liked.albums.push(self.album(item));
             } else {
@@ -647,6 +687,29 @@ impl Backend for Jellyfin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favourites_continue_past_five_thousand_even_with_short_pages() {
+        let mut start = 0;
+        let items = favourite_items(|query| {
+            assert!(query.contains(&format!("&StartIndex={start}&")));
+            let end = (start + 800).min(5001);
+            let items = (start..end)
+                .map(|id| Item {
+                    id: id.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            start = end;
+            Ok(Items {
+                items,
+                total_record_count: 5001,
+            })
+        })
+        .unwrap();
+        assert_eq!(items.len(), 5001);
+        assert_eq!(items.last().unwrap().id, "5000");
+    }
 
     #[test]
     fn parses_items() {

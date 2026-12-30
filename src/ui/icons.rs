@@ -22,6 +22,9 @@ pub enum Icon {
     Folder,
     Server,
     Plus,
+    Up,
+    Minus,
+    Undo,
     Close,
     Back,
     Refresh,
@@ -252,6 +255,25 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             c.rect_line(0.16, 0.54, 0.84, 0.8, 0.06, W);
             c.circle(0.3, 0.33, 0.045);
             c.circle(0.3, 0.67, 0.045);
+        }
+        Icon::Up => {
+            c.line(&[(0.5, 0.87), (0.5, 0.14)], W);
+            c.line(&[(0.18, 0.46), (0.5, 0.14), (0.82, 0.46)], W);
+        }
+        Icon::Minus => c.line(&[(0.15, 0.5), (0.85, 0.5)], W),
+        Icon::Undo => {
+            c.line(&[(0.38, 0.12), (0.13, 0.37), (0.38, 0.62)], W);
+            c.line(
+                &[
+                    (0.15, 0.37),
+                    (0.57, 0.37),
+                    (0.73, 0.41),
+                    (0.84, 0.53),
+                    (0.87, 0.68),
+                    (0.87, 0.85),
+                ],
+                W,
+            );
         }
         Icon::Plus => {
             c.line(&[(0.5, 0.2), (0.5, 0.8)], W);

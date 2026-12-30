@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- Playlists show save status, an Undo button for the last move or removal, and Retry after a failed edit.
+- Added move-up and remove buttons to playlist rows and animated reordering. Reduce motion disables the animation.
+- Playlist edits preserve newly appended tracks and stop if the original rows have changed.
+- Jellyfin now loads favourites beyond the first 5,000 entries.
+- Listening history writes are batched and flushed on exit and when cleared.
+
 ## 0.5.1
 
 - Calmer look: tiles and rows are even surfaces that light up under the pointer, only the large pane of a page is glass. Backdrop and accent colours are less saturated.

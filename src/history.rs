@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use serde::{Deserialize, Serialize};
 
@@ -106,8 +106,8 @@ struct File {
 
 pub struct History {
     records: Mutex<HashMap<Key, Record>>,
-    /// Held while writing, so two saves cannot mix.
-    file: Mutex<PathBuf>,
+    writer: mpsc::SyncSender<Option<mpsc::Sender<()>>>,
+    path: PathBuf,
     enabled: AtomicBool,
     /// Counts plays and skips since the start.
     version: AtomicU64,
@@ -148,12 +148,40 @@ impl History {
             .into_iter()
             .map(|r| ((r.track.source.clone(), r.track.id.clone()), r))
             .collect();
-        Arc::new(Self {
+        let (writer, requests) = mpsc::sync_channel::<Option<mpsc::Sender<()>>>(1);
+        let history = Arc::new(Self {
             records: Mutex::new(records),
-            file: Mutex::new(path),
+            writer,
+            path,
             enabled: AtomicBool::new(enabled),
             version: AtomicU64::new(0),
-        })
+        });
+        let weak = Arc::downgrade(&history);
+        std::thread::Builder::new()
+            .name("canora-history".into())
+            .spawn(move || {
+                while let Ok(request) = requests.recv() {
+                    let Some(history) = weak.upgrade() else { break };
+                    // Coalesce bursts of skips. A flush bypasses the delay.
+                    let done = request.or_else(|| {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(150);
+                        loop {
+                            let remaining =
+                                deadline.checked_duration_since(std::time::Instant::now())?;
+                            if let Some(done) = requests.recv_timeout(remaining).ok()? {
+                                return Some(done);
+                            }
+                        }
+                    });
+                    history.write_snapshot();
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+            })
+            .expect("start history writer");
+        history
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -185,19 +213,24 @@ impl History {
             what(record, now());
         }
         self.version.fetch_add(1, Ordering::Relaxed);
-        // Off the player thread: writing may have to wait for the disk.
-        let this = self.clone();
-        std::thread::spawn(move || this.save());
+        // A pending request already covers the latest state.
+        let _ = self.writer.try_send(None);
     }
 
-    pub fn save(&self) {
-        let Ok(path) = self.file.lock() else { return };
+    pub fn flush(&self) {
+        let (done, wait) = mpsc::channel();
+        if self.writer.send(Some(done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+
+    fn write_snapshot(&self) {
         let records = self.records();
         if let Ok(bytes) = serde_json::to_vec(&File {
             version: 1,
             records,
         }) {
-            let _ = config::write_private(&path, &bytes);
+            let _ = config::write_private(&self.path, &bytes);
         }
     }
 
@@ -222,7 +255,7 @@ impl History {
             records.clear();
         }
         self.version.fetch_add(1, Ordering::Relaxed);
-        self.save();
+        self.flush();
     }
 }
 
@@ -261,12 +294,25 @@ mod tests {
     }
 
     #[test]
+    fn flush_includes_the_last_skip_in_a_burst() {
+        let dir = std::env::temp_dir().join(format!("canora-test-{}", config::random_hex(12)));
+        let path = dir.join("history.json");
+        let history = History::open(path.clone(), true);
+        for _ in 0..500 {
+            history.skipped(&track("a"));
+        }
+        history.flush();
+        assert_eq!(History::open(path, true).records()[0].skips, 500);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn history_is_saved_and_can_be_switched_off_and_cleared() {
         let dir = std::env::temp_dir().join(format!("canora-test-{}", config::random_hex(12)));
         let path = dir.join("history.json");
         let history = History::open(path.clone(), true);
         history.note(&track("a"), Record::play);
-        history.save();
+        history.flush();
         history.set_enabled(false);
         history.note(&track("b"), Record::play);
         assert_eq!(history.len(), 1);

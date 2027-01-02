@@ -129,7 +129,13 @@ impl Covers {
                                 };
                             }
                         };
-                        let decoded = work(job);
+                        // A picture that breaks its decoder is a missing one.
+                        let key = job.key.clone();
+                        let decoded = crate::decode::guarded(|| Ok(work(job))).unwrap_or(Decoded {
+                            key,
+                            image: None,
+                            ambience: None,
+                        });
                         if tx.send(decoded).is_err() {
                             return;
                         }
@@ -189,6 +195,18 @@ impl Covers {
             cover: cover.to_string(),
             large: true,
         })
+    }
+
+    /// Whether the large picture of this cover is still on its way.
+    pub fn pending(&self, source: &str, cover: &str) -> bool {
+        matches!(
+            self.slots.get(&CoverKey {
+                source: source.to_string(),
+                cover: cover.to_string(),
+                large: true,
+            }),
+            Some(Slot::Pending)
+        )
     }
 
     /// Upload finished covers. Call once per frame before drawing.

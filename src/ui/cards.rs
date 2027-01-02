@@ -1,6 +1,9 @@
 //! Albums, artists, songs and mixes as tiles or as lines, the grids and lists
 //! they are laid out in, and the buttons that switch between these layouts.
 
+use std::sync::Arc;
+
+use egui::scroll_area::ScrollBarVisibility;
 use egui::{Color32, CornerRadius, Rect, Response, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 
 use super::glass::{self, Tone};
@@ -10,14 +13,21 @@ use super::widgets;
 use crate::config::Look;
 
 /// Between tiles, in both directions, on every page.
-pub const GAP: f32 = 16.0;
+pub const GAP: f32 = 22.0;
 /// Smallest width of a tile.
-pub const TILE: f32 = 172.0;
-const SMALL_GAP: f32 = 14.0;
+pub const TILE: f32 = 164.0;
+/// Above the first row, for its highlight.
+const TOP: f32 = 12.0;
+/// What a page leaves free at its end: the player floats there.
+pub const FOOT: f32 = 106.0;
+/// The same in empty rows after a list.
+pub const TAIL: usize = 2;
+const SMALL_GAP: f32 = 16.0;
 const SMALL: f32 = 112.0;
 /// Room around a scrolled page, so shadows are not cut at its edges.
 const BLEED: f32 = 22.0;
-const PAD: f32 = 10.0;
+/// How far the highlight of a tile reaches beyond its picture.
+const PAD: f32 = 9.0;
 const LINE: f32 = 62.0;
 
 /// What a tile or line says.
@@ -71,7 +81,7 @@ pub fn tile_height(width: f32, small: bool) -> f32 {
         } else {
             56.0
         };
-        width - PAD + 10.0 + text + PAD
+        width + 11.0 + text
     }
 }
 
@@ -86,8 +96,9 @@ pub fn before(i: usize, cell: f32, gap: f32) -> f32 {
     }
 }
 
-/// A picture with text below it. Large tiles are panes of glass;
-/// small ones are only the picture. `None` while it is out of view.
+/// A picture with text below it. A pane of glass rises behind it under the
+/// pointer and stays while it plays or is selected. `None` while it is out
+/// of view.
 pub fn tile(
     ui: &mut Ui,
     accent: Color32,
@@ -101,9 +112,8 @@ pub fn tile(
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    let pad = if small { 0.0 } else { PAD };
-    let side = width - 2.0 * pad;
-    let still = Rect::from_min_size(rect.min + Vec2::splat(pad), Vec2::splat(side));
+    let side = width;
+    let still = Rect::from_min_size(rect.min, Vec2::splat(side));
     let scale = (side / 150.0).clamp(0.72, 1.0);
     let disc = 42.0 * scale;
     let button = 32.0 * scale;
@@ -123,38 +133,36 @@ pub fn tile(
         || egui::Popup::is_id_open(ui.ctx(), more_id.with("popup"));
     let ctx = ui.ctx().clone();
     let lift = widgets::anim(&ctx, open.id.with("lift"), hovered, 0.2);
-    let up = vec2(0.0, -3.0 * lift);
     let radius = if face.round {
         (side / 2.0).min(255.0)
-    } else {
+    } else if small {
         7.0
+    } else {
+        9.0
     };
     let selected = face.selected == Some(true);
-    if small {
-        if lift > 0.0 {
-            widgets::shadow(ui.painter(), still, radius, (130.0 * lift) as u8);
-        }
-    } else {
-        let tint = if selected || face.playing.is_some() {
-            0.7
-        } else {
-            0.0
-        };
+    let marked = selected || face.playing.is_some();
+    let back = if marked { 1.0 } else { lift };
+    if back > 0.0 {
         let tone = Tone {
             hover: lift,
-            tint,
+            tint: if marked { 0.7 } else { 0.0 },
             clear: false,
         };
-        glass::pane(ui, rect.translate(up), 14.0, tone);
+        let reach = if small { PAD - 2.0 } else { PAD };
+        ui.scope(|ui| {
+            ui.multiply_opacity(back);
+            glass::pane(ui, rect.expand(reach), 15.0, tone);
+        });
     }
-    let picture = still.translate(up);
+    let picture = still;
     art(ui, picture, radius);
     if lift > 0.0 {
         let veil = theme::black((54.0 * lift) as u8);
         ui.painter()
             .rect_filled(picture, CornerRadius::same(radius as u8), veil);
         let over = widgets::anim(&ctx, open.id.with("over"), play.hovered(), 0.14);
-        let at = play_home.translate(up + vec2(0.0, 8.0 * (1.0 - lift)));
+        let at = play_home.translate(vec2(0.0, 8.0 * (1.0 - lift)));
         let fill = theme::mix(accent, Color32::WHITE, 0.12 * over).gamma_multiply(lift);
         let r = disc / 2.0 * (0.8 + 0.2 * lift) * (1.0 + 0.06 * over);
         let inside = ui
@@ -239,7 +247,7 @@ pub fn tile(
     } else {
         picture.left()
     };
-    let y = picture.bottom() + if small { 8.0 } else { 10.0 };
+    let y = picture.bottom() + if small { 8.0 } else { 11.0 };
     let sub_y = y + title.size().y + 1.0;
     painter.galley(pos2(x, y), title, title_color);
     let last_y = sub_y + sub.size().y;
@@ -469,7 +477,7 @@ pub fn fill(width: f32, count: usize, least: f32) -> (usize, f32, f32) {
 /// A scrolled page as wide as `ui`, with room around it for shadows.
 pub fn scroll(ui: &mut Ui, salt: &str, body: impl FnOnce(&mut Ui)) {
     wide(ui, |ui| {
-        egui::ScrollArea::vertical()
+        let shown = egui::ScrollArea::vertical()
             .id_salt(salt)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -477,11 +485,44 @@ pub fn scroll(ui: &mut Ui, salt: &str, body: impl FnOnce(&mut Ui)) {
                     .inner_margin(egui::Margin::symmetric(BLEED as i8, 0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add_space(4.0);
+                        ui.add_space(TOP);
                         body(ui);
+                        ui.add_space(FOOT - 30.0);
                     });
             });
+        soften(ui, shown.inner_rect, shown.state.offset.y);
     });
+}
+
+/// Lets what was scrolled up and away dissolve at the upper edge.
+pub fn soften(ui: &Ui, area: Rect, scrolled: f32) {
+    if scrolled < 1.0 {
+        return;
+    }
+    let mut edge = area;
+    edge.set_height(26.0);
+    let most = (scrolled / 26.0).min(1.0);
+    glass::dissolve(ui, edge, |t| (1.0 - t) * most);
+}
+
+/// Where each initial starts in an ordered list.
+pub type Initials = Arc<Vec<(char, u32)>>;
+
+/// The initials of ordered sort keys. `#` is what comes before the letters
+/// and `…` what comes after them.
+pub fn initials(keys: impl Iterator<Item = String>) -> Initials {
+    let mut found: Vec<(char, u32)> = Vec::new();
+    for (i, key) in keys.enumerate() {
+        let initial = match key.chars().next() {
+            Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+            Some(c) if c > 'z' => '…',
+            _ => '#',
+        };
+        if !found.iter().rev().any(|(c, _)| *c == initial) {
+            found.push((initial, i as u32));
+        }
+    }
+    Arc::new(found)
 }
 
 /// A scrolled list of rows, with room beside them for their highlight.
@@ -490,23 +531,10 @@ pub fn rows(
     salt: &str,
     height: f32,
     count: usize,
-    mut draw: impl FnMut(&mut Ui, usize),
+    marks: &[(char, u32)],
+    draw: impl FnMut(&mut Ui, usize),
 ) {
-    wide(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt(salt)
-            .auto_shrink([false, false])
-            .show_rows(ui, height, count, |ui, range| {
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(BLEED as i8, 0))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        for i in range {
-                            draw(ui, i);
-                        }
-                    });
-            });
-    });
+    stack(ui, salt, height, count, marks, draw);
 }
 
 fn wide(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
@@ -520,13 +548,15 @@ pub fn grid(
     salt: &str,
     count: usize,
     small: bool,
+    marks: &[(char, u32)],
     mut draw: impl FnMut(&mut Ui, usize, f32),
 ) {
     let (cols, size, gap) = columns(ui.available_width(), small);
     let below = if small { 18.0 } else { GAP };
     let height = tile_height(size, small);
     let rows = count.div_ceil(cols);
-    stack(ui, salt, height + below, rows, |ui, row| {
+    let marks: Vec<(char, u32)> = marks.iter().map(|(c, i)| (*c, i / cols as u32)).collect();
+    stack(ui, salt, height + below, rows, &marks, |ui, row| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for i in row * cols..((row + 1) * cols).min(count) {
             ui.add_space(before(i - row * cols, size, gap));
@@ -536,37 +566,123 @@ pub fn grid(
 }
 
 /// The same for lines.
-pub fn lines(ui: &mut Ui, salt: &str, count: usize, draw: impl FnMut(&mut Ui, usize)) {
-    stack(ui, salt, LINE, count, draw);
+pub fn lines(
+    ui: &mut Ui,
+    salt: &str,
+    count: usize,
+    marks: &[(char, u32)],
+    draw: impl FnMut(&mut Ui, usize),
+) {
+    stack(ui, salt, LINE, count, marks, draw);
 }
 
 /// Scrolled rows of one height, of which only those in view are drawn.
-fn stack(ui: &mut Ui, salt: &str, height: f32, count: usize, mut draw: impl FnMut(&mut Ui, usize)) {
-    const TOP: f32 = 6.0;
-    const BOTTOM: f32 = 22.0;
+/// `marks` are the initials and the rows they start in.
+fn stack(
+    ui: &mut Ui,
+    salt: &str,
+    height: f32,
+    count: usize,
+    marks: &[(char, u32)],
+    mut draw: impl FnMut(&mut Ui, usize),
+) {
+    const BOTTOM: f32 = FOOT;
     wide(ui, |ui| {
-        egui::ScrollArea::vertical()
+        let jump = ui.id().with((salt, "jump"));
+        let mut area = egui::ScrollArea::vertical()
             .id_salt(salt)
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, view| {
-                ui.set_height(TOP + height * count as f32 + BOTTOM);
-                let area = ui.max_rect();
-                let first = ((view.min.y - TOP) / height).floor().max(0.0) as usize;
-                let last = ((view.max.y - TOP) / height).ceil().max(0.0) as usize;
-                for row in first..last.min(count) {
-                    let top = area.top() + TOP + height * row as f32;
-                    let rect = Rect::from_min_max(
-                        pos2(area.left() + BLEED, top),
-                        pos2(area.right() - BLEED, top + height),
-                    );
-                    let place = UiBuilder::new()
-                        .id_salt(row)
-                        .max_rect(rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Min));
-                    draw(&mut ui.new_child(place), row);
-                }
-            });
+            .auto_shrink([false, false]);
+        let seen = ui.available_height();
+        let long = TOP + height * count as f32 + BOTTOM > 3.0 * seen;
+        let step = if long {
+            rail_step(seen, marks.len())
+        } else {
+            None
+        };
+        if step.is_some() {
+            // The initials take the place of the bar.
+            area = area.scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+        }
+        if let Some(row) = ui.data_mut(|d| d.remove_temp::<u32>(jump)) {
+            // Just below the edge, where the page is no longer faded.
+            area = area.vertical_scroll_offset((height * row as f32 - 14.0).max(0.0));
+        }
+        let shown = area.show_viewport(ui, |ui, view| {
+            ui.set_height(TOP + height * count as f32 + BOTTOM);
+            let area = ui.max_rect();
+            let first = ((view.min.y - TOP) / height).floor().max(0.0) as usize;
+            let last = ((view.max.y - TOP) / height).ceil().max(0.0) as usize;
+            for row in first..last.min(count) {
+                let top = area.top() + TOP + height * row as f32;
+                let rect = Rect::from_min_max(
+                    pos2(area.left() + BLEED, top),
+                    pos2(area.right() - BLEED, top + height),
+                );
+                let place = UiBuilder::new()
+                    .id_salt(row)
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Min));
+                let mut ui = ui.new_child(place);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                draw(&mut ui, row);
+            }
+        });
+        soften(ui, shown.inner_rect, shown.state.offset.y);
+        if let Some(step) = step {
+            let first = (shown.state.offset.y / height).round() as u32;
+            rail(ui, shown.inner_rect, step, marks, first, jump);
+        }
     });
+}
+
+/// Height of an initial in [`rail`], if the page has use and room for them.
+fn rail_step(height: f32, count: usize) -> Option<f32> {
+    // A handful of them is no faster than the wheel.
+    let step = ((height - FOOT - TOP) / count.max(1) as f32)
+        .min(18.0)
+        .floor();
+    (count >= 8 && step >= 11.0).then_some(step)
+}
+
+/// The initials at the right edge of a long list; a press or a drag goes to
+/// where they start. `first` is the row at the top.
+fn rail(ui: &Ui, area: Rect, step: f32, marks: &[(char, u32)], first: u32, jump: egui::Id) {
+    let room = area.height() - FOOT - TOP;
+    let size = vec2(26.0, step * marks.len() as f32);
+    let top = area.top() + TOP + ((room - size.y) / 2.0).round();
+    let rect = Rect::from_min_size(pos2(area.right() - BLEED + 5.0, top), size);
+    let response = ui.interact(rect, jump, Sense::click_and_drag());
+    let under = response
+        .interact_pointer_pos()
+        .or(response.hover_pos())
+        .map(|p| (((p.y - rect.top()) / step).max(0.0) as usize).min(marks.len() - 1));
+    // Several may start in one row; the first of them stands for it.
+    let now = match marks.iter().position(|(_, row)| *row >= first) {
+        Some(n) if marks[n].1 == first => n,
+        Some(n) => n.saturating_sub(1),
+        None => marks.len() - 1,
+    };
+    for (n, (initial, _)) in marks.iter().enumerate() {
+        let color = if under == Some(n) || now == n {
+            TEXT
+        } else if under.is_some() {
+            DIM
+        } else {
+            FAINT
+        };
+        let at = pos2(rect.center().x, rect.top() + step * (n as f32 + 0.5));
+        let font = theme::medium(if under == Some(n) { 13.0 } else { 10.0 });
+        ui.painter()
+            .text(at, egui::Align2::CENTER_CENTER, initial, font, color);
+    }
+    if let Some(n) = under {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let chosen = response.clicked() || response.is_pointer_button_down_on();
+        if chosen && marks[n].1 != first {
+            ui.data_mut(|d| d.insert_temp(jump, marks[n].1));
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 /// Width of [`layout_switch`].
@@ -632,4 +748,17 @@ pub fn chips_fit(ui: &Ui, labels: &[&str]) -> bool {
         })
         .sum();
     wide + SWITCH + 230.0 < ui.available_width()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initials_are_found_once_and_in_order() {
+        let names = ["(x)", "1999", "Abba", "air", "Ärzte", "The Beatles", "東京"];
+        let keys = names.iter().map(|n| crate::model::sort_key(n));
+        let found = initials(keys);
+        assert_eq!(*found, [('#', 0), ('A', 2), ('B', 5), ('…', 6)]);
+    }
 }

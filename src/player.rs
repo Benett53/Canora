@@ -9,24 +9,24 @@
 //! behind it in the output, which makes album playback gapless.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rodio::{Decoder, Player, Source};
+use rodio::{Player, Source};
 use serde::{Deserialize, Serialize};
-use souvlaki::{
-    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
-};
 
 use crate::config::{self, Repeat, StreamQuality};
 use crate::covers;
+use crate::decode::{self, Careful};
 use crate::eq::{EqShared, Equalizer};
 use crate::fade::{FadeOut, Faded};
 use crate::history::History;
 use crate::loudness::{self, Level};
 use crate::model::{Track, audio_line};
-use crate::source::{ReadSeek, Registry};
+use crate::mpris;
+use crate::source::{self, Registry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlayState {
@@ -148,11 +148,11 @@ pub enum Command {
         generation: u64,
         path: PathBuf,
     },
-    Media(MediaControlEvent),
+    Media(mpris::Event),
 }
 
 pub struct Loaded {
-    decoder: Decoder<Box<dyn ReadSeek>>,
+    decoder: Careful,
     duration: f64,
     info: StreamInfo,
     level: Option<Level>,
@@ -160,7 +160,7 @@ pub struct Loaded {
 
 #[cfg(test)]
 impl Loaded {
-    pub fn into_decoder(self) -> Decoder<Box<dyn ReadSeek>> {
+    pub fn into_decoder(self) -> Careful {
         self.decoder
     }
 }
@@ -179,7 +179,7 @@ impl Handle {
     /// Stop playback and wait (briefly) until the queue is saved.
     pub fn shutdown(&self) {
         self.send(Command::Shutdown);
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1500) {
             if self.shared.lock().map(|s| s.stopped).unwrap_or(true) {
                 return;
@@ -226,26 +226,7 @@ pub fn spawn(
     let _ = std::thread::Builder::new()
         .name("canora-player".into())
         .spawn(move || {
-            let mut controller =
-                match Controller::new(registry, options, tx, shared.clone(), wake.clone()) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Ok(mut s) = shared.lock() {
-                            s.error = Some((1, format!("No audio output: {e}")));
-                        }
-                        wake();
-                        // Keep draining so senders never block or error.
-                        while let Ok(command) = rx.recv() {
-                            if matches!(command, Command::Shutdown) {
-                                break;
-                            }
-                        }
-                        if let Ok(mut s) = shared.lock() {
-                            s.stopped = true;
-                        }
-                        return;
-                    }
-                };
+            let mut controller = Controller::new(registry, options, tx, shared, wake);
             controller.run(rx);
         });
     handle
@@ -263,18 +244,46 @@ struct Preload {
     fade: FadeOut,
     factor: f32,
     /// Waits here for the crossfade instead of behind the current track.
-    held: Option<Decoder<Box<dyn ReadSeek>>>,
+    held: Option<Careful>,
     crossing: bool,
 }
 
 /// Unplayable tracks in a row that are skipped before playback stops.
 const MAX_SKIPS: u32 = 5;
 
+/// How long the audio device stays open without music.
+const REST_AFTER: Duration = Duration::from_secs(15);
+const REST_AFTER_STREAM: Duration = Duration::from_secs(600);
+/// How long a track waits for the audio device to come back, as it does
+/// after a restart of the sound server.
+const WAIT_FOR_DEVICE: Duration = Duration::from_secs(12);
+/// A track that stands still for so long has lost its device: not every
+/// sound system reports that. Streams may also wait for their server.
+const STILL: Duration = Duration::from_secs(4);
+const STILL_STREAM: Duration = Duration::from_secs(30);
+
 /// How long before the sleep timer ends the music starts to fade.
 const SLEEP_FADE: f64 = 12.0;
 
 struct Controller {
-    sink: rodio::MixerDeviceSink,
+    /// The audio device. Closed while nothing plays, so that it can sleep.
+    sink: Option<rodio::MixerDeviceSink>,
+    /// The device reported that it is gone.
+    lost: Arc<AtomicBool>,
+    /// When the device was lost during a track that goes on as soon as there
+    /// is one again.
+    waiting: Option<Instant>,
+    /// When and where in which track that began, to notice a device that
+    /// opens but does not play.
+    trouble: Option<(Instant, usize, f64)>,
+    /// Where the running track was last seen to move, and when.
+    moved: (Duration, Instant),
+    /// The usual device worked before: nothing else may take its place.
+    usual: bool,
+    /// Since when nothing plays.
+    quiet: Option<Instant>,
+    /// Where the paused track continues after the device was closed.
+    parked: Option<f64>,
     player: Player,
     /// The track before, while it fades out under the current one.
     leaving: Option<Player>,
@@ -286,7 +295,7 @@ struct Controller {
     tx: Sender<Command>,
     shared: Arc<Mutex<Snapshot>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    mpris: Option<MediaControls>,
+    mpris: Option<mpris::Controls>,
 
     queue: Vec<Track>,
     queue_version: u64,
@@ -314,7 +323,7 @@ struct Controller {
     even_volume: bool,
     crossfade: u32,
     history: Arc<History>,
-    sleep_at: Option<std::time::Instant>,
+    sleep_at: Option<Instant>,
     sleep_after_track: bool,
     eq: Arc<EqShared>,
     stream: Option<StreamInfo>,
@@ -343,19 +352,23 @@ impl Controller {
         tx: Sender<Command>,
         shared: Arc<Mutex<Snapshot>>,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Self, String> {
-        let mut sink = rodio::DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
-        sink.log_on_drop(false);
-        let player = Player::connect_new(sink.mixer());
-        player.set_volume(curve(options.volume));
-        player.pause();
-
-        let mpris = start_media_controls(tx.clone());
+    ) -> Self {
+        let controls = tx.clone();
+        let mpris = mpris::Controls::new(move |event| {
+            let _ = controls.send(Command::Media(event));
+        });
         let seed = u64::from_le_bytes(config::random_bytes());
 
         let mut controller = Self {
-            sink,
-            player,
+            sink: None,
+            lost: Arc::default(),
+            waiting: None,
+            trouble: None,
+            moved: (Duration::ZERO, Instant::now()),
+            usual: false,
+            quiet: None,
+            parked: None,
+            player: Player::new().0,
             leaving: None,
             fade: FadeOut::default(),
             factor: 1.0,
@@ -395,7 +408,127 @@ impl Controller {
             rng: seed | 1,
         };
         controller.restore();
-        Ok(controller)
+        controller
+    }
+
+    /// Open the audio device unless it is open.
+    fn open_device(&mut self) -> Result<(), String> {
+        if self.lost.swap(false, Ordering::Relaxed) {
+            self.close_device();
+        }
+        if self.sink.is_some() {
+            return Ok(());
+        }
+        let lost = self.lost.clone();
+        let report = move |error: rodio::CpalError| {
+            use rodio::CpalErrorKind::{DeviceNotAvailable, HostUnavailable, StreamInvalidated};
+            if matches!(
+                error.kind(),
+                DeviceNotAvailable | HostUnavailable | StreamInvalidated
+            ) {
+                lost.store(true, Ordering::Relaxed);
+            }
+        };
+        let mut sink = rodio::DeviceSinkBuilder::from_default_device()
+            .and_then(|b| b.with_error_callback(report).open_sink_or_fallback());
+        if sink.is_ok() {
+            self.usual = true;
+        } else if !self.usual {
+            // Any other device, on systems without a default one.
+            sink = rodio::DeviceSinkBuilder::open_default_sink();
+        }
+        let mut sink = sink.map_err(|e| e.to_string())?;
+        sink.log_on_drop(false);
+        self.player = Player::connect_new(sink.mixer());
+        self.player.pause();
+        self.sink = Some(sink);
+        self.apply_volume();
+        Ok(())
+    }
+
+    /// Keeps the place in a paused track and lets go of the device.
+    fn park(&mut self) {
+        if self.state == PlayState::Paused && self.parked.is_none() {
+            self.parked = Some(self.position());
+        }
+        self.close_device();
+    }
+
+    /// Let go of the audio device and everything queued in it.
+    fn close_device(&mut self) {
+        self.preload = None;
+        self.leaving = None;
+        // Not `clear`, which waits for a device that may be gone.
+        self.player = Player::new().0;
+        self.sink = None;
+    }
+
+    /// Close the device after a while without music; "play" opens it again
+    /// at the same place.
+    fn rest(&mut self) {
+        if self.sink.is_none() || self.state == PlayState::Loading {
+            return;
+        }
+        if self.lost.load(Ordering::Relaxed) {
+            self.park();
+            return;
+        }
+        let since = *self.quiet.get_or_insert_with(Instant::now);
+        // A stream would have to be downloaded again.
+        let local = self
+            .current()
+            .is_none_or(|t| t.source == crate::model::LOCAL_SOURCE);
+        let limit = if local || self.state == PlayState::Stopped {
+            REST_AFTER
+        } else {
+            REST_AFTER_STREAM
+        };
+        if since.elapsed() < limit {
+            return;
+        }
+        self.park();
+    }
+
+    /// Whether the running track has come to a halt without an end.
+    fn stands_still(&mut self) -> bool {
+        let position = self.player.get_pos();
+        if position != self.moved.0 || self.player.empty() {
+            self.moved = (position, Instant::now());
+            return false;
+        }
+        let local = self
+            .current()
+            .is_none_or(|t| t.source == crate::model::LOCAL_SOURCE);
+        self.moved.1.elapsed() > if local { STILL } else { STILL_STREAM }
+    }
+
+    /// The device is gone in the middle of a track: stay where the music was
+    /// until there is one again.
+    fn lose_device(&mut self) {
+        let Some(index) = self.index else { return };
+        let at = self.position();
+        let since = match self.trouble {
+            Some((since, i, place)) if i == index && (at - place).abs() < 2.0 => since,
+            _ => Instant::now(),
+        };
+        self.trouble = Some((since, index, at));
+        self.state = PlayState::Paused;
+        self.parked = Some(at);
+        self.close_device();
+        self.waiting = Some(since);
+        self.publish(true);
+        self.update_playback();
+    }
+
+    /// Goes on with the track if the device is back.
+    fn await_device(&mut self, since: Instant) {
+        if since.elapsed() > WAIT_FOR_DEVICE {
+            self.waiting = None;
+            self.error("The audio output stopped working".into());
+            self.publish(true);
+        } else if self.open_device().is_ok() {
+            self.play();
+        }
     }
 
     fn restore(&mut self) {
@@ -432,7 +565,15 @@ impl Controller {
 
     fn run(&mut self, rx: Receiver<Command>) {
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            // Nothing to do without music but to wait for a command.
+            let pause = match self.state {
+                PlayState::Playing | PlayState::Loading => Duration::from_millis(100),
+                _ if self.waiting.is_some() => Duration::from_millis(400),
+                _ if self.sleep_at.is_some() => Duration::from_millis(100),
+                _ if self.sink.is_some() => Duration::from_secs(3),
+                _ => Duration::from_secs(3600),
+            };
+            match rx.recv_timeout(pause) {
                 Ok(Command::Shutdown) => {
                     self.finish();
                     return;
@@ -468,6 +609,10 @@ impl Controller {
 
     /// Drop everything that plays or waits in the output.
     fn silence(&mut self) {
+        if self.lost.load(Ordering::Relaxed) {
+            self.close_device();
+            return;
+        }
         self.player.clear();
         self.leaving = None;
         self.preload = None;
@@ -479,7 +624,9 @@ impl Controller {
 
     fn position(&self) -> f64 {
         match self.state {
-            PlayState::Playing | PlayState::Paused => self.player.get_pos().as_secs_f64(),
+            PlayState::Playing | PlayState::Paused => self
+                .parked
+                .unwrap_or_else(|| self.player.get_pos().as_secs_f64()),
             _ => self.resume_at.unwrap_or(0.0),
         }
     }
@@ -572,9 +719,7 @@ impl Controller {
             Command::Volume(volume) => {
                 self.volume = volume.clamp(0.0, 1.0);
                 self.apply_volume();
-                if let Some(m) = &mut self.mpris {
-                    let _ = m.set_volume(f64::from(self.volume));
-                }
+                self.update_playback();
                 self.publish(false);
             }
             Command::Shuffle(on) => {
@@ -588,11 +733,13 @@ impl Controller {
                         self.changed_queue();
                     }
                 }
+                self.update_playback();
                 self.publish(true);
             }
             Command::Repeat(repeat) => {
                 self.repeat = repeat;
                 self.check_preload();
+                self.update_playback();
                 self.publish(true);
             }
             Command::Quality(quality) => self.quality = quality,
@@ -606,7 +753,7 @@ impl Controller {
                 match sleep {
                     Some(Sleep::In(seconds)) => {
                         let after = Duration::from_secs_f64(seconds.clamp(0.0, 86_400.0));
-                        self.sleep_at = Some(std::time::Instant::now() + after);
+                        self.sleep_at = Some(Instant::now() + after);
                     }
                     Some(Sleep::EndOfTrack) => self.sleep_after_track = true,
                     None => {}
@@ -630,48 +777,33 @@ impl Controller {
         }
     }
 
-    fn media(&mut self, event: MediaControlEvent) {
+    fn media(&mut self, event: mpris::Event) {
+        use mpris::Event;
         match event {
-            MediaControlEvent::Play => self.play(),
-            MediaControlEvent::Pause => self.pause(),
-            MediaControlEvent::Toggle => self.handle(Command::Toggle),
-            MediaControlEvent::Next => self.next(),
-            MediaControlEvent::Previous => self.previous(),
-            MediaControlEvent::Stop => {
+            Event::Play => self.play(),
+            Event::Pause => self.pause(),
+            Event::Toggle => self.handle(Command::Toggle),
+            Event::Next => self.next(),
+            Event::Previous => self.previous(),
+            Event::Stop => {
                 self.pause();
                 self.seek(0.0);
             }
-            MediaControlEvent::Seek(dir) => {
-                let step = if dir == souvlaki::SeekDirection::Forward {
-                    10.0
-                } else {
-                    -10.0
-                };
-                self.seek(self.position() + step);
-            }
-            MediaControlEvent::SeekBy(dir, by) => {
-                let by = by.as_secs_f64();
-                let step = if dir == souvlaki::SeekDirection::Forward {
-                    by
-                } else {
-                    -by
-                };
-                self.seek(self.position() + step);
-            }
-            MediaControlEvent::SetPosition(MediaPosition(at)) => self.seek(at.as_secs_f64()),
-            MediaControlEvent::SetVolume(v) => self.handle(Command::Volume(v as f32)),
-            MediaControlEvent::SetShuffle(on) => self.handle(Command::Shuffle(on)),
-            MediaControlEvent::Raise => {
+            Event::SeekBy(seconds) => self.seek(self.position() + seconds),
+            Event::SeekTo(seconds) => self.seek(seconds),
+            Event::Volume(volume) => self.handle(Command::Volume(volume as f32)),
+            Event::Shuffle(on) => self.handle(Command::Shuffle(on)),
+            Event::Repeat(repeat) => self.handle(Command::Repeat(repeat)),
+            Event::Raise => {
                 self.raise += 1;
                 self.publish(true);
             }
-            MediaControlEvent::Quit => {
+            Event::Quit => {
                 if let Ok(mut s) = self.shared.lock() {
                     s.quit = true;
                 }
                 (self.wake)();
             }
-            _ => {}
         }
     }
 
@@ -679,6 +811,7 @@ impl Controller {
         self.queue_version += 1;
         self.preload_failed = None;
         self.check_preload();
+        self.update_playback();
         self.publish(true);
     }
 
@@ -708,9 +841,7 @@ impl Controller {
     fn apply_volume(&mut self) {
         let mut volume = curve(self.volume);
         if let Some(at) = self.sleep_at {
-            let left = at
-                .saturating_duration_since(std::time::Instant::now())
-                .as_secs_f64();
+            let left = at.saturating_duration_since(Instant::now()).as_secs_f64();
             volume *= (left / SLEEP_FADE).min(1.0) as f32;
         }
         self.player.set_volume(volume);
@@ -765,6 +896,8 @@ impl Controller {
 
     fn stop_all(&mut self) {
         self.generation += 1;
+        self.waiting = None;
+        self.parked = None;
         self.silence();
         self.stream = None;
         self.state = PlayState::Stopped;
@@ -776,8 +909,19 @@ impl Controller {
     }
 
     fn play(&mut self) {
+        if self.state == PlayState::Paused && self.lost.load(Ordering::Relaxed) {
+            self.park();
+        }
         match self.state {
+            PlayState::Paused if self.parked.is_some() => {
+                let at = self.parked.take();
+                if let Some(index) = self.index {
+                    self.load(index, true);
+                    self.resume_at = at;
+                }
+            }
             PlayState::Paused => {
+                self.moved.1 = Instant::now();
                 self.player.play();
                 if let Some(p) = &self.leaving {
                     p.play();
@@ -803,6 +947,8 @@ impl Controller {
     }
 
     fn pause(&mut self) {
+        self.waiting = None;
+        self.trouble = None;
         if self.state == PlayState::Loading {
             self.autoplay = false;
             self.publish(true);
@@ -826,18 +972,29 @@ impl Controller {
         };
         let target = seconds.clamp(0.0, max.max(0.0));
         match self.state {
+            PlayState::Paused if self.parked.is_some() => {
+                self.parked = Some(target);
+                self.publish(true);
+                self.seeked(target);
+            }
             PlayState::Playing | PlayState::Paused => {
                 if let Err(e) = self.player.try_seek(Duration::from_secs_f64(target)) {
                     self.error(format!("Cannot seek in this track: {e}"));
                 }
                 self.publish(true);
-                self.update_playback();
+                self.seeked(self.position());
             }
             PlayState::Stopped if self.index.is_some() => {
                 self.resume_at = Some(target);
                 self.publish(true);
             }
             _ => {}
+        }
+    }
+
+    fn seeked(&self, position: f64) {
+        if let Some(mpris) = &self.mpris {
+            mpris.seeked(position);
         }
     }
 
@@ -910,8 +1067,19 @@ impl Controller {
         };
         self.generation += 1;
         self.silence();
+        self.parked = None;
+        self.waiting = None;
+        self.quiet = None;
         self.preload_failed = None;
         self.index = Some(index);
+        if let Err(e) = self.open_device() {
+            self.state = PlayState::Stopped;
+            self.duration = track.duration;
+            self.error(format!("No audio output: {e}"));
+            self.publish(true);
+            self.update_metadata();
+            return;
+        }
         self.state = PlayState::Loading;
         self.autoplay = autoplay;
         self.resume_at = None;
@@ -934,7 +1102,8 @@ impl Controller {
             .spawn(move || {
                 let result = open_track(&registry, &track, quality).map(|mut loaded| {
                     if even {
-                        loaded.level = level_of(&registry, &track, loaded.duration);
+                        let level = || Ok(level_of(&registry, &track, loaded.duration));
+                        loaded.level = decode::guarded(level).unwrap_or_default();
                     }
                     loaded
                 });
@@ -1079,7 +1248,8 @@ impl Controller {
     fn cross(&mut self, mut p: Preload, length: f64) {
         let Some(decoder) = p.held.take() else { return };
         let length = Duration::from_secs_f64(length.max(0.1));
-        let next = Player::connect_new(self.sink.mixer());
+        let Some(sink) = &self.sink else { return };
+        let next = Player::connect_new(sink.mixer());
         next.append(Faded::new(
             Equalizer::new(decoder, self.eq.clone()),
             p.factor,
@@ -1111,7 +1281,7 @@ impl Controller {
 
     fn tick(&mut self) {
         if let Some(at) = self.sleep_at {
-            let left = at.saturating_duration_since(std::time::Instant::now());
+            let left = at.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 self.fall_asleep();
             } else if left.as_secs_f64() < SLEEP_FADE {
@@ -1119,6 +1289,16 @@ impl Controller {
             }
         }
         if self.state != PlayState::Playing {
+            self.moved.1 = Instant::now();
+            match self.waiting {
+                Some(since) => self.await_device(since),
+                None => self.rest(),
+            }
+            return;
+        }
+        self.quiet = None;
+        if self.lost.load(Ordering::Relaxed) || self.stands_still() {
+            self.lose_device();
             return;
         }
         if self.leaving.as_ref().is_some_and(|p| p.empty()) {
@@ -1273,8 +1453,7 @@ impl Controller {
             s.raise = self.raise;
             s.sleep = match self.sleep_at {
                 Some(at) => Some(Sleep::In(
-                    at.saturating_duration_since(std::time::Instant::now())
-                        .as_secs_f64(),
+                    at.saturating_duration_since(Instant::now()).as_secs_f64(),
                 )),
                 None => self.sleep_after_track.then_some(Sleep::EndOfTrack),
             };
@@ -1292,39 +1471,36 @@ impl Controller {
     }
 
     fn update_metadata_with(&mut self, cover: Option<PathBuf>) {
-        let track = self.current().cloned();
-        let duration = self.duration;
-        let Some(mpris) = &mut self.mpris else { return };
-        let cover_url = cover.map(|p| format!("file://{}", p.display()));
-        match &track {
-            Some(t) => {
-                let _ = mpris.set_metadata(MediaMetadata {
-                    title: Some(&t.title),
-                    album: Some(&t.album),
-                    artist: Some(&t.artist),
-                    cover_url: cover_url.as_deref(),
-                    duration: (duration > 0.0).then(|| Duration::from_secs_f64(duration)),
-                });
-            }
-            None => {
-                let _ = mpris.set_metadata(MediaMetadata::default());
-            }
+        if let Some(mpris) = &self.mpris {
+            mpris.set_track(
+                self.generation,
+                self.current(),
+                self.duration,
+                cover.as_deref(),
+            );
         }
         self.update_playback();
     }
 
-    fn update_playback(&mut self) {
-        let progress = Some(MediaPosition(Duration::from_secs_f64(
-            self.position().max(0.0),
-        )));
-        let state = self.state;
-        let Some(mpris) = &mut self.mpris else { return };
-        let playback = match state {
-            PlayState::Playing => MediaPlayback::Playing { progress },
-            PlayState::Paused | PlayState::Loading => MediaPlayback::Paused { progress },
-            PlayState::Stopped => MediaPlayback::Stopped,
+    /// Tell the desktop how things stand.
+    fn update_playback(&self) {
+        let Some(mpris) = &self.mpris else { return };
+        let last = self.index.is_none_or(|i| i + 1 >= self.queue.len());
+        let shown = mpris::Shown {
+            status: match self.state {
+                PlayState::Playing => mpris::Status::Playing,
+                PlayState::Loading if self.autoplay => mpris::Status::Playing,
+                PlayState::Paused | PlayState::Loading => mpris::Status::Paused,
+                PlayState::Stopped => mpris::Status::Stopped,
+            },
+            volume: f64::from(self.volume),
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            can_next: !last || self.repeat != Repeat::Off && !self.queue.is_empty(),
+            can_previous: self.index.is_some(),
+            has_track: !self.queue.is_empty(),
         };
-        let _ = mpris.set_playback(playback);
+        mpris.update(shown, self.position());
     }
 }
 
@@ -1386,32 +1562,16 @@ pub(crate) fn open_track(
     let byte_len = input.len;
     let format = input.hint.clone().or_else(|| track.format.clone());
     // Local files are never converted; servers convert when asked to.
-    let transcoded = track.source != crate::model::LOCAL_SOURCE && quality.bitrate().is_some();
-    let mut builder = Decoder::builder()
-        .with_data(input.reader)
-        .with_seekable(true)
-        .with_gapless(true);
-    if let Some(len) = input.len {
-        builder = builder.with_byte_len(len);
-    }
-    if let Some(hint) = &input.hint {
-        builder = builder.with_hint(hint);
-    }
-    let decoder = builder.build().map_err(|e| {
-        let detail = e.to_string();
-        if detail.to_lowercase().contains("unsupported") || detail.contains("probe") {
-            "the file is damaged or not in a format Canora can play".to_string()
-        } else {
-            format!("the file could not be read ({detail})")
-        }
-    })?;
+    let transcoded = track.source != crate::model::LOCAL_SOURCE
+        && source::served_bitrate(track.format.as_deref(), quality).is_some();
+    let decoder = decode::open(input)?;
     let duration = decoder
         .total_duration()
         .map(|d| d.as_secs_f64())
         .filter(|d| *d > 0.0)
         .unwrap_or(track.duration);
     let bitrate = if transcoded {
-        quality.bitrate().unwrap_or(0)
+        source::served_bitrate(track.format.as_deref(), quality).unwrap_or(0)
     } else if track.bitrate > 0 {
         track.bitrate
     } else {
@@ -1434,21 +1594,6 @@ pub(crate) fn open_track(
         info,
         level: None,
     })
-}
-
-fn start_media_controls(tx: Sender<Command>) -> Option<MediaControls> {
-    let mut controls = MediaControls::new(PlatformConfig {
-        display_name: "Canora",
-        dbus_name: "canora",
-        hwnd: None,
-    })
-    .ok()?;
-    controls
-        .attach(move |event| {
-            let _ = tx.send(Command::Media(event));
-        })
-        .ok()?;
-    Some(controls)
 }
 
 #[cfg(test)]

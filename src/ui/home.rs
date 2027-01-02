@@ -48,7 +48,14 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     };
     let ready = stored.as_ref().is_some_and(|s| !s.home.pool.is_empty());
     let (_, hour) = history::local_time();
-    views::header(app, ui, greeting(hour), &detail, actions, |_| {});
+    let mut stats = false;
+    views::header(app, ui, greeting(hour), &detail, actions, |ui| {
+        let icon = Some(Icon::Stats);
+        stats = widgets::pill(ui, "Statistics", icon, PillStyle::Ghost, accent).clicked();
+    });
+    if stats {
+        actions.push(Action::Navigate(View::Stats));
+    }
     if !views::source_status(app, ui, actions) {
         return;
     }
@@ -276,7 +283,8 @@ fn sections(
         );
     }
     if !home.fresh.is_empty() {
-        fresh(app, ui, &home.fresh, actions);
+        let detail = "Songs you have never played, close to what you like";
+        songs(app, ui, "Not heard yet", detail, &home.fresh, actions);
     }
     if let Some(albums) = albums {
         let played = albums_of(&recent, albums);
@@ -519,7 +527,7 @@ fn save_as_playlist(source: &str, name: &str, tracks: &[Track]) -> Action {
     })
 }
 
-fn artist_card(
+pub(super) fn artist_card(
     app: &mut App,
     ui: &mut Ui,
     source: &str,
@@ -546,21 +554,31 @@ fn artist_card(
     );
 }
 
-/// Songs never played, in columns, each with why it is here.
-fn fresh(app: &mut App, ui: &mut Ui, fresh: &[Suggested], actions: &mut Vec<Action>) {
-    const TITLE: &str = "Not heard yet";
+/// Songs in columns, each with why it is here.
+pub(super) fn songs(
+    app: &mut App,
+    ui: &mut Ui,
+    title: &str,
+    detail: &str,
+    items: &[Suggested],
+    actions: &mut Vec<Action>,
+) {
     let accent = app.accent;
     let width = ui.available_width();
-    let tracks = || fresh.iter().map(|s| s.track.clone()).collect::<Vec<_>>();
-    section_title(ui, TITLE, width, |ui| {
+    let tracks = || items.iter().map(|s| s.track.clone()).collect::<Vec<_>>();
+    section_title(ui, title, width, |ui| {
         if widgets::chip(ui, "Show all", false, accent).clicked() {
             let mix = Arc::new(Mix {
-                title: TITLE.into(),
-                detail: "Songs you have never played, close to what you like".into(),
+                title: title.into(),
+                detail: detail.into(),
                 tracks: tracks(),
             });
             actions.push(Action::Navigate(View::Mix(MixPage {
-                label: "Suggestions",
+                label: if app.view == View::Stats {
+                    "Statistics"
+                } else {
+                    "Suggestions"
+                },
                 mix,
             })));
         }
@@ -571,7 +589,7 @@ fn fresh(app: &mut App, ui: &mut Ui, fresh: &[Suggested], actions: &mut Vec<Acti
     });
     let least = 300.0_f32.max((width - 3.0 * GAP) / 4.0);
     let (cols, cell, gap) = cards::split(width, least, GAP);
-    for (r, row) in fresh.chunks(cols).take(4).enumerate() {
+    for (r, row) in items.chunks(cols).take(4).enumerate() {
         if r > 0 {
             ui.add_space(GAP);
         }
@@ -599,7 +617,7 @@ fn suggestion(
 ) -> bool {
     let accent = app.accent;
     let track = &item.track;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 72.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 60.0), Sense::click());
     if !ui.is_rect_visible(rect) {
         return false;
     }
@@ -612,8 +630,13 @@ fn suggestion(
         hover,
         ..Default::default()
     };
-    glass::pane(ui, rect, 12.0, tone);
-    let cover = Rect::from_min_size(rect.min + Vec2::splat(8.0), Vec2::splat(56.0));
+    if hover > 0.0 {
+        ui.scope(|ui| {
+            ui.multiply_opacity(hover);
+            glass::pane(ui, rect.expand2(vec2(8.0, 7.0)), 14.0, tone);
+        });
+    }
+    let cover = Rect::from_min_size(rect.min, Vec2::splat(60.0));
     let tex = app.covers.get(&track.source, track.cover.as_deref(), false);
     widgets::cover(ui, cover, tex, &track.album, 6.0);
     let playing = app
@@ -634,13 +657,13 @@ fn suggestion(
         );
     }
     let x = cover.right() + 14.0;
-    let text_w = rect.right() - x - 14.0 - 60.0 * hover;
+    let text_w = rect.right() - x - 4.0 - 66.0 * hover;
     let title_color = if playing {
         theme::mix(accent, TEXT, 0.25)
     } else {
         TEXT
     };
-    let mut y = rect.top() + 10.0;
+    let mut y = rect.top() + 4.0;
     for (text, font, color) in [
         (&track.title, theme::medium(13.5), title_color),
         (&track.artist, theme::sans(12.0), cards::soft()),
@@ -774,6 +797,27 @@ fn list_head(
     ui.add_space(24.0);
 }
 
+/// Says that a list is empty, above something to go on with.
+fn none_yet(ui: &mut Ui, title: &str, detail: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
+    let tone = Tone {
+        tint: 0.15,
+        ..Default::default()
+    };
+    glass::pane(ui, rect, 16.0, tone);
+    let icon = Rect::from_center_size(pos2(rect.left() + 44.0, rect.center().y), Vec2::splat(24.0));
+    icons::paint(ui.painter(), icon, Icon::HeartLine, cards::soft());
+    let x = icon.right() + 24.0;
+    let width = rect.right() - x - 20.0;
+    let title = theme::heading(ui.painter(), title, 23.0, width);
+    let detail = theme::block_job(detail, theme::sans(13.0), cards::soft(), width, 2);
+    let detail = ui.painter().layout_job(detail);
+    let top = rect.center().y - (title.size().y + detail.size().y + 3.0) / 2.0;
+    let below = top + title.size().y + 3.0;
+    ui.painter().galley(pos2(x, top), title, TEXT);
+    ui.painter().galley(pos2(x, below), detail, TEXT);
+}
+
 fn rows(
     app: &mut App,
     ui: &mut Ui,
@@ -781,7 +825,7 @@ fn rows(
     tracks: &Arc<Vec<Track>>,
     actions: &mut Vec<Action>,
 ) {
-    cards::rows(ui, list, ROW, tracks.len(), |ui, i| {
+    cards::rows(ui, list, ROW, tracks.len(), &[], |ui, i| {
         let play = || Action::PlayTracks(tracks.to_vec(), i);
         views::track_row(
             app,
@@ -863,11 +907,20 @@ pub fn favourites_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     if show_albums {
         if albums.is_empty() {
-            views::empty(
-                ui,
-                "No favourite albums yet",
-                "The heart on an album's page puts it here.",
-            );
+            let (recent, _) = app.lately();
+            let known = app.current_source().albums.ready().cloned();
+            let played = known.map(|a| albums_of(&recent, &a)).unwrap_or_default();
+            cards::scroll(ui, "no-liked-albums", |ui| {
+                none_yet(
+                    ui,
+                    "No favourite albums yet",
+                    "The heart on an album's page puts it here.",
+                );
+                if !played.is_empty() {
+                    ui.add_space(SECTION);
+                    album_shelf(app, ui, "Recently played", &played, actions);
+                }
+            });
             return;
         }
         let playlists = app.editable_playlists(&source);
@@ -879,17 +932,29 @@ pub fn favourites_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             &albums,
             crate::config::Look::Tiles,
             "liked-albums",
+            &[],
             &playlists,
             actions,
         );
         return;
     }
     if tracks.is_empty() {
-        views::empty(
+        let (recent, repeat) = app.lately();
+        let (title, tracks) = if repeat.len() >= 5 {
+            ("What you play most", repeat)
+        } else {
+            ("Recently played", recent)
+        };
+        none_yet(
             ui,
             "No favourite songs yet",
             "The heart next to a song puts it here. Favourites also shape the suggestions on Home.",
         );
+        if !tracks.is_empty() {
+            ui.add_space(SECTION);
+            section_title(ui, title, ui.available_width(), |_| {});
+            rows(app, ui, "favourites-none", &tracks, actions);
+        }
         return;
     }
     ui.horizontal(|ui| {

@@ -2,6 +2,7 @@
 
 mod config;
 mod covers;
+mod decode;
 mod discover;
 mod eq;
 mod fade;
@@ -12,20 +13,21 @@ mod loudness;
 mod m3u;
 mod mix;
 mod model;
+mod mpris;
 mod player;
 mod remote;
 mod secrets;
 mod smart;
 mod source;
+mod stats;
 mod ui;
 mod update;
-
-use std::sync::Arc;
 
 const HELP: &str = "\
 Canora — music player for local files, Navidrome/Subsonic and Jellyfin.
 
 Usage: canora [option]
+       canora <file, folder or playlist>...
 
   --toggle     play or pause in the running copy
   --next       next track
@@ -58,6 +60,11 @@ fn command_line() -> Option<i32> {
         "--next" => "next",
         "--previous" => "previous",
         "--quit" => "quit",
+        "--" | "--updated" => return None,
+        other if other.starts_with('-') => {
+            eprintln!("canora: unknown option {other}; see canora --help");
+            return Some(2);
+        }
         _ => return None,
     };
     // `--quit` without a running copy is not an error: nothing to quit.
@@ -67,6 +74,26 @@ fn command_line() -> Option<i32> {
         eprintln!("canora: Canora is not running");
         Some(1)
     }
+}
+
+/// The files to play that were named on the command line. Options are left
+/// out: an update from an older version starts with some of its own.
+fn files(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::path::PathBuf> {
+    let absolute = |arg: std::ffi::OsString| {
+        let url = arg.to_str().and_then(|a| a.strip_prefix("file://"));
+        match url {
+            Some(path) => Some(m3u::percent_decode(path).into()),
+            None => std::path::absolute(arg).ok(),
+        }
+    };
+    let mut options = true;
+    args.filter(|arg| {
+        let option = options && arg.as_encoded_bytes().starts_with(b"-");
+        options &= arg != "--";
+        !option
+    })
+    .filter_map(absolute)
+    .collect()
 }
 
 fn renderer_options() -> egui_wgpu::WgpuConfiguration {
@@ -97,22 +124,34 @@ fn main() -> eframe::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
         slot = instance::acquire();
     }
+    if updated {
+        update::refresh_menu_entry();
+    }
+    let files = files(std::env::args_os().skip(1));
     let Some((_guard, listener)) = slot else {
-        instance::send("show");
+        if files.is_empty() {
+            instance::send("show");
+        } else {
+            instance::send_files(&files);
+        }
         return Ok(());
     };
 
     let config = config::Config::load();
     let _ = config.save();
     let registry = source::Registry::default();
-    let local = Arc::new(library::LocalLibrary::from_cache());
+    let local = library::LocalLibrary::from_cache();
     registry.insert(model::LOCAL_SOURCE, local.clone());
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Canora")
         .with_app_id("canora")
-        .with_inner_size(window_size())
-        .with_min_inner_size([980.0, 640.0]);
+        .with_inner_size(window_size(&config))
+        .with_min_inner_size(config::SMALLEST_WINDOW);
+    // Asking for "not maximized" makes some window managers resize it.
+    if config.maximized {
+        viewport = viewport.with_maximized(true);
+    }
     if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/icon-256.png")) {
         let icon = icon.to_rgba8();
         let (width, height) = icon.dimensions();
@@ -153,6 +192,9 @@ fn main() -> eframe::Result<()> {
                 wake.clone(),
             );
             let (tx, rx) = std::sync::mpsc::channel();
+            if !files.is_empty() {
+                let _ = tx.send(instance::Request::Open(files));
+            }
             instance::serve(listener, player.clone(), tx, wake);
             Ok(Box::new(ui::App::new(
                 cc, config, registry, local, player, eq, history, rx,
@@ -162,7 +204,7 @@ fn main() -> eframe::Result<()> {
 }
 
 /// Debug builds take another size from `CANORA_SIZE`, as `1320x840`.
-fn window_size() -> [f32; 2] {
+fn window_size(config: &config::Config) -> [f32; 2] {
     #[cfg(debug_assertions)]
     if let Ok(size) = std::env::var("CANORA_SIZE")
         && let Some((w, h)) = size.split_once('x')
@@ -170,5 +212,28 @@ fn window_size() -> [f32; 2] {
     {
         return [w, h];
     }
-    [1320.0, 840.0]
+    config.window.unwrap_or([1320.0, 840.0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_told_from_options() {
+        let found = |args: &[&str]| -> Vec<String> {
+            files(args.iter().map(|a| a.into()))
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(found(&["--updated", "--show"]).is_empty());
+        assert_eq!(
+            found(&["/a b.mp3", "file:///c%20d.flac"]),
+            ["/a b.mp3", "/c d.flac"]
+        );
+        let odd = found(&["--", "-odd.mp3", "--"]);
+        assert_eq!(odd.len(), 2);
+        assert!(odd[0].starts_with('/') && odd[0].ends_with("/-odd.mp3"));
+    }
 }

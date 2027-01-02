@@ -49,6 +49,7 @@ pub enum Icon {
     /// Small tiles.
     Grid,
     List,
+    Stats,
 }
 
 struct Canvas<'a> {
@@ -212,6 +213,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 for y in [0.14, 0.415, 0.69] {
                     c.rect(x, y, x + 0.17, y + 0.17, 0.04);
                 }
+            }
+        }
+        Icon::Stats => {
+            for (x, top) in [(0.16, 0.5), (0.42, 0.18), (0.68, 0.36)] {
+                c.rect(x, top, x + 0.16, 0.84, 0.05);
             }
         }
         Icon::List => {

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.0
+
+Design
+- The player floats as a glass bar over the page; the page fades out below it and at the upper edge.
+- Covers stand without boxes. Background and accent follow the opened album, artist or playlist.
+- Song lists show album and year as columns. Auto DJ tiles show covers of the genre or decade.
+- Album pages list more albums by the artist. Settings use switches.
+
+New
+- Statistics: songs played, listening time, a chart of the last 30 days, top artists, songs, albums and genres, over all time or lately. Opened from Home or Settings; computed locally.
+- Audio files, folders and `.m3u` playlists can be opened from the file manager or with `canora <file>...`, also from outside the library. On X11 they can be dropped onto the window.
+- Initials at the edge of long lists of songs, albums and artists jump to a letter.
+- Window size is remembered. New keys: Ctrl+↑/↓ volume, Ctrl+Q quit. Settings list all keys.
+- Play with an empty queue starts a mix.
+
+Performance
+- Idle wakeups reduced from about 240 to 7 per second; the audio device is closed 15 seconds after playback stops.
+- The library index loads in the background: 60,000 songs take about 30 % less processor time at start.
+
+Security
+- Audio files are checked before decoding. Damaged or crafted files no longer end the program.
+- Updates are only installed if the signature names the offered version, and only loaded over HTTPS.
+- Servers added with an `https` address are never contacted over `http`, even after a redirect.
+- Updated dependencies with known vulnerabilities.
+
+Fixed
+- Names with accents are sorted with their base letter; artists are sorted without a leading "The".
+- After a restart of the sound server the music went on without sound. It now continues where it was, or pauses there if no output returns.
+
 ## 0.6.0
 
 - Playlists show save status, an Undo button for the last move or removal, and Retry after a failed edit.

@@ -299,6 +299,45 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool, accent: Color32) -> Respon
     response
 }
 
+/// A labelled switch. The label takes clicks as well.
+pub fn switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color32) -> Response {
+    let size = vec2(34.0, 20.0);
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::sans(13.5), TEXT);
+    let whole = vec2(size.x + 12.0 + text.size().x, text.size().y.max(24.0));
+    let (rect, mut response) = ui.allocate_exact_size(whole, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let t = anim(ui.ctx(), response.id.with("on"), *on, 0.16);
+    let hover = anim(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered(),
+        0.14,
+    );
+    let track = Rect::from_min_size(pos2(rect.left(), rect.center().y - size.y / 2.0), size);
+    let off = theme::white(34 + (18.0 * hover) as u8);
+    let knob = theme::mix(theme::white(210), theme::on(accent), t);
+    ui.painter()
+        .rect_filled(track, 10, theme::mix(off, accent, t));
+    let x = egui::lerp(track.left() + 10.0..=track.right() - 10.0, t);
+    ui.painter()
+        .circle_filled(pos2(x, track.center().y), 7.0, knob);
+    let at = pos2(track.right() + 12.0, rect.center().y - text.size().y / 2.0);
+    ui.painter().galley(at, text, TEXT);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let selected = *on;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, selected, label)
+    });
+    response
+}
+
 /// A colour swatch for picking the accent.
 pub fn swatch(ui: &mut Ui, color: Color32, selected: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());

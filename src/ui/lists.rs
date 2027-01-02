@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use egui::{Align, CornerRadius, Layout, Rect, Sense, Ui, Vec2, pos2, vec2};
 
-use super::cards::{self, GAP};
-use super::glass;
+use super::cards::{self, Face, GAP};
+use super::glass::{self, Tone};
 use super::home::{SECTION, section_title};
 use super::icons::{self, Icon};
 use super::theme::{self, DIM, FAINT, TEXT};
@@ -14,8 +14,9 @@ use super::views::{self, Row, RowExtra};
 use super::widgets::{self, PillStyle};
 use super::{Action, App, Dialog, Edit, Intent, Load, Pick, SongSort, plural};
 use crate::config::Look;
+use crate::covers::Covers;
 use crate::mix::Seed;
-use crate::model::{Matcher, Playlist, Track, fold, format_length, sort_key};
+use crate::model::{Artist, Matcher, Playlist, Track, fold, format_length, sort_key};
 
 /// Tracks a click in the song list queues, counted from the clicked one.
 const PLAY_WINDOW: usize = 500;
@@ -193,14 +194,23 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         app.song_sort,
         app.song_filter.trim().to_string(),
     );
-    let order = match &app.song_order {
-        Some((k, order)) if *k == key => order.clone(),
+    let (order, marks) = match &app.song_order {
+        Some((k, order, marks)) if *k == key => (order.clone(), marks.clone()),
         _ => {
             let order = Arc::new(song_order(&songs, key.2, &key.3));
-            app.song_order = Some((key, order.clone()));
+            let track = |i: &u32| &songs[*i as usize];
+            let marks = match key.2 {
+                SongSort::Title => cards::initials(order.iter().map(|i| sort_key(&track(i).title))),
+                SongSort::Artist => {
+                    cards::initials(order.iter().map(|i| sort_key(&track(i).artist)))
+                }
+                SongSort::Album => cards::initials(order.iter().map(|i| sort_key(&track(i).album))),
+                SongSort::Year | SongSort::Added => Default::default(),
+            };
+            app.song_order = Some((key, order.clone(), marks.clone()));
             // Sorting made thousands of short-lived keys; give that back.
             crate::library::release_memory();
-            order
+            (order, marks)
         }
     };
     if order.is_empty() {
@@ -223,13 +233,20 @@ pub fn songs_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     };
     if look != Look::List {
         let small = look == Look::Small;
-        cards::grid(ui, "song-tiles", order.len(), small, |ui, i, size| {
-            let track = &songs[order[i] as usize];
-            views::track_tile(app, ui, track, size, small, &|| play(i), row(i), actions);
-        });
+        cards::grid(
+            ui,
+            "song-tiles",
+            order.len(),
+            small,
+            &marks,
+            |ui, i, size| {
+                let track = &songs[order[i] as usize];
+                views::track_tile(app, ui, track, size, small, &|| play(i), row(i), actions);
+            },
+        );
         return;
     }
-    cards::rows(ui, "songs", ROW, order.len(), |ui, i| {
+    cards::rows(ui, "songs", ROW, order.len(), &marks, |ui, i| {
         let track = &songs[order[i] as usize];
         views::track_row(
             app,
@@ -448,14 +465,15 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
 
     let editable = playlist.editable;
     let mut list_top = None;
-    let clip = ui.available_rect_before_wrap();
+    let mut clip = ui.available_rect_before_wrap();
+    clip.max.y -= cards::FOOT - 20.0;
     let list = format!("playlist {}", playlist.id);
-    egui::ScrollArea::vertical()
+    let shown = egui::ScrollArea::vertical()
         .id_salt(("playlist", &playlist.id))
         .auto_shrink([false, false])
-        .show_rows(ui, ROW, tracks.len(), |ui, range| {
+        .show_rows(ui, ROW, tracks.len() + cards::TAIL, |ui, range| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            for i in range {
+            for i in range.start..range.end.min(tracks.len()) {
                 let track = &tracks[i];
                 ui.horizontal(|ui| {
                     if editable {
@@ -503,6 +521,7 @@ pub fn playlist_page(app: &mut App, ui: &mut Ui, playlist: &Playlist, actions: &
                 views::scroll_at_edges(ui, clip);
             }
         });
+    cards::soften(ui, shown.inner_rect, shown.state.offset.y);
 
     if let Some(from) = app.dragging
         && let Some(to) = views::drop_line(ui, list_top, ROW, tracks.len(), clip, accent)
@@ -598,12 +617,14 @@ pub fn dj_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     );
     let genres = source.genres.clone();
     let decades = source.decades.clone();
-    let mut artists: Vec<(String, usize)> = source
-        .artists
-        .iter()
-        .map(|a| (a.name.clone(), a.album_count))
-        .collect();
-    artists.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let source_id = source.id.clone();
+    let faces = source.faces.clone();
+    let pictures = |key: &str| faces.get(key).cloned().unwrap_or_default();
+    let mut artists: Vec<Artist> = source.artists.to_vec();
+    artists.sort_by(|a, b| {
+        let albums = b.album_count.cmp(&a.album_count);
+        albums.then_with(|| a.name.cmp(&b.name))
+    });
     artists.truncate(24);
     let playing = app.snap.current().cloned();
     views::header(app, ui, "Auto DJ", &detail, actions, |_| {});
@@ -645,71 +666,75 @@ pub fn dj_page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     }
 
-    egui::ScrollArea::vertical()
-        .id_salt("dj")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let width = ui.available_width();
-            section_title(ui, "Start with", width, |_| {});
-            let start = 1 + usize::from(playing.is_some());
-            wall(ui, start, 250.0, 92.0, |ui, i, size| {
-                let (title, detail, seed, icon, dj) = match &playing {
-                    Some(track) if i == 1 => (
-                        "Like what is playing",
-                        format!("{} · {}", track.title, track.artist),
-                        track.album.as_str(),
-                        Icon::Disc,
-                        Seed::Track(Box::new(track.clone())),
-                    ),
-                    _ => (
-                        "Whole library",
-                        "Anything, well mixed".to_string(),
-                        "everything",
-                        Icon::Shuffle,
-                        Seed::Everything,
-                    ),
-                };
-                if tile(ui, title, &detail, seed, size, Some(icon)).clicked() {
-                    actions.push(Action::StartDj(dj));
+    cards::scroll(ui, "dj", |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width();
+        section_title(ui, "Start with", width, |_| {});
+        let start = 1 + usize::from(playing.is_some());
+        let covers = &mut app.covers;
+        wall(ui, start, 300.0, 104.0, |ui, i, size| {
+            let (title, detail, dj) = match &playing {
+                Some(track) if i == 1 => (
+                    "Like what is playing",
+                    format!("{} · {}", track.title, track.artist),
+                    Seed::Track(Box::new(track.clone())),
+                ),
+                _ => (
+                    "Whole library",
+                    "Anything, well mixed".to_string(),
+                    Seed::Everything,
+                ),
+            };
+            let own = match &playing {
+                Some(track) if i == 1 => track.cover.iter().cloned().collect(),
+                _ => pictures(""),
+            };
+            if tile(ui, covers, &source_id, title, &detail, &own, size).clicked() {
+                actions.push(Action::StartDj(dj));
+            }
+        });
+        if !genres.is_empty() {
+            ui.add_space(SECTION);
+            section_title(ui, "Genres", width, |_| {});
+            wall(ui, genres.len().min(30), 230.0, 88.0, |ui, i, size| {
+                let (genre, count) = &genres[i];
+                let detail = format!("{count} {}", plural(*count, "album"));
+                let own = pictures(&genre.to_lowercase());
+                if tile(ui, covers, &source_id, genre, &detail, &own, size).clicked() {
+                    actions.push(Action::StartDj(Seed::Genre(genre.clone())));
                 }
             });
-            if !genres.is_empty() {
-                ui.add_space(SECTION);
-                section_title(ui, "Genres", width, |_| {});
-                wall(ui, genres.len().min(30), 170.0, 76.0, |ui, i, size| {
-                    let (genre, count) = &genres[i];
-                    let detail = format!("{count} {}", plural(*count, "album"));
-                    if tile(ui, genre, &detail, genre, size, None).clicked() {
-                        actions.push(Action::StartDj(Seed::Genre(genre.clone())));
+        }
+        if !decades.is_empty() {
+            ui.add_space(SECTION);
+            section_title(ui, "Decades", width, |_| {});
+            wall(ui, decades.len(), 230.0, 88.0, |ui, i, size| {
+                let decade = decades[decades.len() - 1 - i];
+                let label = format!("{decade}s");
+                let own = pictures(&label);
+                if tile(ui, covers, &source_id, &label, "", &own, size).clicked() {
+                    actions.push(Action::StartDj(Seed::Decade(decade)));
+                }
+            });
+        }
+        if !artists.is_empty() {
+            ui.add_space(SECTION);
+            section_title(ui, "Artists", width, |_| {});
+            let playlists = app.editable_playlists(&source_id);
+            let (cols, size, gap) = cards::columns(width, true);
+            for row in artists.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (i, artist) in row.iter().enumerate() {
+                        ui.add_space(cards::before(i, size, gap));
+                        artist_start(app, ui, &source_id, artist, size, &playlists, actions);
                     }
                 });
+                ui.add_space(18.0);
             }
-            if !decades.is_empty() {
-                ui.add_space(SECTION);
-                section_title(ui, "Decades", width, |_| {});
-                wall(ui, decades.len(), 124.0, 60.0, |ui, i, size| {
-                    let decade = decades[decades.len() - 1 - i];
-                    let label = format!("{decade}s");
-                    if tile(ui, &label, "", &label, size, None).clicked() {
-                        actions.push(Action::StartDj(Seed::Decade(decade)));
-                    }
-                });
-            }
-            if !artists.is_empty() {
-                ui.add_space(SECTION);
-                section_title(ui, "Artist mixes", width, |_| {});
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-                    for (name, _) in &artists {
-                        if widgets::chip(ui, name, false, accent).clicked() {
-                            actions.push(Action::StartDj(Seed::Artist(name.clone())));
-                        }
-                    }
-                });
-            }
-            ui.add_space(30.0);
-        });
+        }
+        ui.add_space(20.0);
+    });
 }
 
 /// `count` cards in rows that fill the width.
@@ -735,55 +760,110 @@ fn wall(
     }
 }
 
-/// A coloured card that starts something; lifts a little on hover.
+/// An artist whose picture starts a mix around them.
+fn artist_start(
+    app: &mut App,
+    ui: &mut Ui,
+    source: &str,
+    artist: &Artist,
+    size: f32,
+    playlists: &[Playlist],
+    actions: &mut Vec<Action>,
+) {
+    let name = &artist.name;
+    let face = Face {
+        title: name,
+        round: true,
+        ..Default::default()
+    };
+    let hit = cards::tile(
+        ui,
+        app.accent,
+        size,
+        true,
+        &face,
+        &mut |ui, rect, radius| {
+            let tex = app.covers.get(source, artist.cover.as_deref(), false);
+            widgets::cover(ui, rect, tex, name, radius);
+        },
+    );
+    let Some(hit) = hit else { return };
+    if hit.play.clicked() || hit.open.clicked() {
+        actions.push(Action::StartDj(Seed::Artist(name.clone())));
+    }
+    hit.menu(|ui| actions.extend(views::artist_menu(ui, name, playlists)));
+}
+
+/// A card that starts something: what it is, and covers from it fanned out on
+/// the right.
 fn tile(
     ui: &mut Ui,
+    covers: &mut Covers,
+    source: &str,
     title: &str,
     detail: &str,
-    seed: &str,
+    pictures: &[String],
     size: Vec2,
-    icon: Option<Icon>,
 ) -> egui::Response {
+    const STEP: f32 = 26.0;
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let lift = widgets::anim(ui.ctx(), response.id.with("lift"), response.hovered(), 0.18);
-    let shown = rect.translate(vec2(0.0, -3.0 * lift));
-    if lift > 0.0 {
-        widgets::shadow(ui.painter(), shown, 12.0, (130.0 * lift) as u8);
-    }
-    widgets::wash(ui.painter(), shown, seed, 12.0, 1.35 + 0.25 * lift);
-    let painter = ui.painter();
-    let mut x = shown.left() + 16.0;
-    if let Some(icon) = icon {
-        icons::paint(
-            painter,
-            Rect::from_center_size(pos2(x + 11.0, shown.center().y), Vec2::splat(22.0)),
-            icon,
-            theme::white(220),
+    let hover = widgets::anim(ui.ctx(), response.id.with("lift"), response.hovered(), 0.18);
+    let tone = Tone {
+        hover,
+        ..Default::default()
+    };
+    glass::pane(ui, rect, 14.0, tone);
+
+    let x = rect.left() + 18.0;
+    let title_g = ui.painter().layout_job(theme::line_job(
+        title,
+        theme::medium(15.5),
+        TEXT,
+        rect.width() - 36.0,
+    ));
+    let detail_g = ui.painter().layout_job(theme::line_job(
+        detail,
+        theme::sans(12.5),
+        cards::soft(),
+        rect.width() - 36.0,
+    ));
+    // As many covers as the text leaves room for, the first one on top.
+    let side = (rect.height() - 24.0).min(76.0);
+    let free = rect.right() - 12.0 - x - title_g.size().x.max(110.0) - 16.0 - side;
+    let fits = 1 + (free / STEP).max(0.0) as usize;
+    let count = pictures.len().min(fits);
+    let fan = STEP + 5.0 * hover;
+    let mut end = rect.right() - 12.0;
+    for (n, cover) in pictures.iter().take(count).enumerate().rev() {
+        let small = side * (1.0 - 0.1 * n as f32);
+        let right = rect.right() - 12.0 - (count - 1 - n) as f32 * fan;
+        let at = Rect::from_center_size(
+            pos2(right - small / 2.0, rect.center().y),
+            Vec2::splat(small),
         );
-        x += 34.0;
+        end = end.min(at.left());
+        widgets::shadow(ui.painter(), at, 7.0, 90);
+        let tex = covers.get(source, Some(cover), false);
+        widgets::cover(ui, at, tex, cover, 7.0);
     }
-    let width = shown.right() - x - 12.0;
-    let title_g = painter.layout_job(theme::line_job(title, theme::medium(15.0), TEXT, width));
-    if detail.is_empty() {
-        painter.galley(
-            pos2(x, shown.center().y - title_g.size().y / 2.0),
-            title_g,
-            TEXT,
-        );
-    } else {
-        let detail_g = painter.layout_job(theme::line_job(
-            detail,
-            theme::sans(12.0),
-            theme::white(170),
-            width,
-        ));
-        let top = shown.center().y - (title_g.size().y + detail_g.size().y + 2.0) / 2.0;
-        let detail_y = top + title_g.size().y + 2.0;
-        painter.galley(pos2(x, top), title_g, TEXT);
-        painter.galley(pos2(x, detail_y), detail_g, theme::white(170));
+    let painter = ui
+        .painter()
+        .with_clip_rect(Rect::from_min_max(rect.min, pos2(end - 8.0, rect.bottom())));
+    let painter = painter.with_clip_rect(painter.clip_rect().intersect(ui.clip_rect()));
+    let height = title_g.size().y
+        + if detail.is_empty() {
+            0.0
+        } else {
+            detail_g.size().y + 2.0
+        };
+    let top = rect.center().y - height / 2.0;
+    let detail_y = top + title_g.size().y + 2.0;
+    painter.galley(pos2(x, top), title_g, TEXT);
+    if !detail.is_empty() {
+        painter.galley(pos2(x, detail_y), detail_g, TEXT);
     }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

@@ -507,7 +507,7 @@ fn draw(
         .collect()
 }
 
-fn main_artist(t: &Track) -> &str {
+pub fn main_artist(t: &Track) -> &str {
     people(&t.artist, "").first().copied().unwrap_or("")
 }
 

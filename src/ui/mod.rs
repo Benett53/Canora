@@ -7,6 +7,7 @@ mod icons;
 mod lists;
 mod picks;
 mod settings;
+mod stats;
 mod theme;
 mod views;
 mod widgets;
@@ -27,7 +28,7 @@ use crate::history::History;
 use crate::library::LocalLibrary;
 use crate::mix::Seed;
 use crate::model::{
-    Album, Artist, LOCAL_SOURCE, Liked, Lyrics, Matcher, Playlist, Track, artists_of,
+    Album, Artist, LOCAL_SOURCE, Liked, Lyrics, Matcher, Playlist, Track, artists_of, sort_key,
 };
 use crate::player::{self, Command, PlayState, Snapshot};
 use crate::smart::Smart;
@@ -67,6 +68,10 @@ pub struct SourceState {
     /// Genres by number of albums, most common first.
     pub genres: Arc<Vec<(String, usize)>>,
     pub decades: Arc<Vec<u32>>,
+    /// A few covers for each genre, in lower case, and decade, as "1990s".
+    pub faces: Arc<HashMap<String, Vec<String>>>,
+    /// Where each initial starts among the artists.
+    pub initials: cards::Initials,
 }
 
 #[derive(Clone, PartialEq)]
@@ -87,6 +92,8 @@ pub enum View {
     Search,
     NowPlaying,
     Settings,
+    /// What was played, in numbers.
+    Stats,
 }
 
 /// Orders of the song list.
@@ -329,6 +336,11 @@ enum Job {
         result: Result<Vec<Track>, String>,
     },
     Scanned(usize),
+    Opened {
+        tracks: Vec<Track>,
+        /// Files that cannot be played.
+        refused: usize,
+    },
     SignedIn(Result<ServerConfig, String>),
     Folder(Option<PathBuf>),
     Lyrics {
@@ -462,7 +474,7 @@ pub struct App {
     applied_accent: Color32,
     pub sort: Sort,
     /// Albums of the current source in the current order.
-    pub sorted: Option<(SortKey, Arc<Vec<Album>>)>,
+    pub sorted: Option<(SortKey, Arc<Vec<Album>>, cards::Initials)>,
     pub queue_open: bool,
     pub seek_drag: Option<f32>,
     seen_error: u64,
@@ -489,7 +501,7 @@ pub struct App {
     pub song_sort: SongSort,
     pub song_filter: String,
     /// Positions into the song list in the shown order, and what made it.
-    pub song_order: Option<(lists::OrderKey, Arc<Vec<u32>>)>,
+    pub song_order: Option<(lists::OrderKey, Arc<Vec<u32>>, cards::Initials)>,
     pub playlists: HashMap<String, Load<Arc<Vec<Playlist>>>>,
     pub playlist_tracks: HashMap<(String, String), Load<Arc<Vec<Track>>>>,
     /// Playlist changes run one after another on their own thread, so two
@@ -511,6 +523,9 @@ pub struct App {
     pub home: HashMap<String, Load<Arc<picks::Stored>>>,
     home_busy: HashSet<String>,
     lately: Option<picks::Lately>,
+    stats: Option<picks::ShownStats>,
+    /// The statistics rank by the last weeks instead of all time.
+    pub stats_lately: bool,
     /// First item shown on each shelf of Home.
     pub shelves: HashMap<String, usize>,
     pub smart: Vec<Smart>,
@@ -566,7 +581,10 @@ impl App {
                 .name("canora-playlists".into())
                 .spawn(move || {
                     while let Ok(op) = ops_rx.recv() {
-                        let _ = tx.send(op());
+                        // One that fails badly must not take the rest along.
+                        if let Ok(job) = crate::decode::guarded(|| Ok(op())) {
+                            let _ = tx.send(job);
+                        }
                         ctx.request_repaint();
                     }
                 });
@@ -640,6 +658,8 @@ impl App {
             home: HashMap::new(),
             home_busy: HashSet::new(),
             lately: None,
+            stats: None,
+            stats_lately: false,
             shelves: HashMap::new(),
             smart: picks::load_smart(),
             smart_tracks: HashMap::new(),
@@ -679,6 +699,8 @@ impl App {
             artists: Arc::default(),
             genres: Arc::default(),
             decades: Arc::default(),
+            faces: Arc::default(),
+            initials: Arc::default(),
         });
         for server in self.config.servers.clone() {
             self.add_source(&server);
@@ -709,6 +731,8 @@ impl App {
             artists: Arc::default(),
             genres: Arc::default(),
             decades: Arc::default(),
+            faces: Arc::default(),
+            initials: Arc::default(),
         });
     }
 
@@ -1006,6 +1030,7 @@ impl App {
                             | View::Search
                             | View::Songs
                             | View::AutoDj
+                            | View::Stats
                     ) {
                         self.navigate(View::Home);
                     }
@@ -1018,6 +1043,15 @@ impl App {
             Action::PlayArtist(name, intent) => self.play_artist(name, intent),
             Action::PlayTracks(tracks, start) => self.send(Command::SetQueue { tracks, start }),
             Action::Queue(tracks, intent) => self.queue_tracks(tracks, intent),
+            // Nothing to play yet: pick something.
+            Action::Player(Command::Toggle) if self.snap.queue.is_empty() => {
+                let tracks = self.for_you();
+                if tracks.is_empty() {
+                    self.apply(Action::StartDj(Seed::Everything));
+                } else {
+                    self.queue_tracks(tracks, Intent::Play);
+                }
+            }
             Action::Player(command) => self.send(command),
             Action::ToggleQueue => self.queue_open = !self.queue_open,
             Action::ToggleLyrics => {
@@ -1446,10 +1480,14 @@ impl App {
                     };
                     match result {
                         Ok(albums) => {
-                            state.artists = Arc::new(artists_of(&albums));
+                            let artists = artists_of(&albums);
+                            let keys = artists.iter().map(|a| sort_key(&a.name));
+                            state.initials = cards::initials(keys);
+                            state.artists = Arc::new(artists);
                             let (genres, decades) = facets(&albums);
                             state.genres = Arc::new(genres);
                             state.decades = Arc::new(decades);
+                            state.faces = Arc::new(faces(&albums));
                             state.albums = Load::Ready(Arc::new(albums));
                         }
                         Err(e) => state.albums = Load::Failed(e),
@@ -1508,6 +1546,22 @@ impl App {
                     }
                     self.load_albums(0);
                     let _ = count;
+                }
+                Job::Opened { tracks, refused } => {
+                    let files = plural(refused, "file");
+                    if refused > 0 && tracks.is_empty() {
+                        let those = if refused == 1 {
+                            "This file"
+                        } else {
+                            "These files"
+                        };
+                        self.notify(format!("{those} cannot be played."), true);
+                    } else if refused > 0 {
+                        self.notify(format!("{refused} {files} cannot be played."), true);
+                    } else if tracks.is_empty() {
+                        self.notify("There is no music in there.".into(), true);
+                    }
+                    self.queue_tracks(tracks, Intent::Play);
                 }
                 Job::SignedIn(result) => {
                     self.form.busy = false;
@@ -2075,18 +2129,59 @@ impl App {
         }
     }
 
-    fn follow_accent(&mut self, ctx: &egui::Context) {
-        let target = match self.snap.current().cloned() {
-            _ if !self.config.accent_from_cover => {
-                let [r, g, b] = self.config.accent;
-                Color32::from_rgb(r, g, b)
+    /// The picture that colours the window: that of the opened album, artist
+    /// or playlist, and of the playing track everywhere else.
+    fn scene(&self) -> Option<(String, String)> {
+        let own = match &self.view {
+            View::Album(album) => Some((album.source.clone(), album.cover.clone()?)),
+            View::Playlist(list) => list.cover.clone().map(|c| (list.source.clone(), c)),
+            View::Mix(page) => page
+                .mix
+                .tracks
+                .iter()
+                .find_map(|t| Some((t.source.clone(), t.cover.clone()?))),
+            View::Artist(name) => {
+                let source = self.current_source();
+                let artist = source
+                    .artists
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(name));
+                artist.and_then(|a| Some((source.id.clone(), a.cover.clone()?)))
             }
-            Some(track) => self
-                .covers
-                .ambience(&track.source, track.cover.as_deref())
-                .and_then(|a| a.accent)
-                .unwrap_or(theme::DEFAULT_ACCENT),
-            None => theme::DEFAULT_ACCENT,
+            _ => None,
+        };
+        own.or_else(|| {
+            let track = self.snap.current()?;
+            Some((track.source.clone(), track.cover.clone()?))
+        })
+    }
+
+    fn follow_accent(&mut self, ctx: &egui::Context) {
+        let scene = self.scene();
+        let mut picture = None;
+        let mut accent = theme::DEFAULT_ACCENT;
+        if let Some((source, cover)) = &scene {
+            if let Some(found) = self.covers.ambience(source, Some(cover)) {
+                picture = Some(found.backdrop.clone());
+                accent = found.accent.unwrap_or(accent);
+            } else if self.covers.pending(source, cover) {
+                // The old colours stay until the new ones are known.
+                picture = self.backdrop.clone();
+                accent = self.accent;
+            }
+        }
+        // A new picture cross-fades the room instead of switching it.
+        if picture.as_ref().map(|t| t.id()) != self.backdrop.as_ref().map(|t| t.id()) {
+            if let Some(old) = self.backdrop.take() {
+                self.backdrop_prev = Some((old, Instant::now()));
+            }
+            self.backdrop = picture;
+        }
+        let target = if self.config.accent_from_cover {
+            accent
+        } else {
+            let [r, g, b] = self.config.accent;
+            Color32::from_rgb(r, g, b)
         };
         if target != self.accent {
             let next = theme::mix(self.accent, target, 0.18);
@@ -2113,8 +2208,21 @@ impl App {
             if i.modifiers.alt && i.key_pressed(Key::ArrowLeft) {
                 actions.push(Action::Back);
             }
+            if i.modifiers.command && i.key_pressed(Key::Q) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             if typing {
                 return;
+            }
+            let louder = |by: f32| {
+                let volume = (self.snap.volume + by).clamp(0.0, 1.0);
+                Action::Player(Command::Volume(volume))
+            };
+            if i.modifiers.command && i.key_pressed(Key::ArrowUp) {
+                actions.push(louder(0.05));
+            }
+            if i.modifiers.command && i.key_pressed(Key::ArrowDown) {
+                actions.push(louder(-0.05));
             }
             if i.key_pressed(Key::Space) {
                 actions.push(Action::Player(Command::Toggle));
@@ -2152,6 +2260,43 @@ impl App {
         }
     }
 
+    /// Plays files, folders and playlists from anywhere on the computer.
+    fn open_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let local = self.local.clone();
+        self.spawn(move || {
+            let (tracks, refused) = local.open_files(&paths);
+            Job::Opened { tracks, refused }
+        });
+    }
+
+    /// Keeps the size of the window for the next start.
+    fn remember_window(&mut self, ctx: &egui::Context) {
+        let (size, maximized, settled) = ctx.input(|i| {
+            let window = i.viewport();
+            let on = |state: Option<bool>| state.unwrap_or(false);
+            let size = i.content_rect().size();
+            let settled = !on(window.fullscreen) && !on(window.minimized);
+            (size, on(window.maximized), settled)
+        });
+        if !settled {
+            return;
+        }
+        let same = |a: f32, b: f32| (a - b).abs() < 1.0;
+        let known = |[w, h]: [f32; 2]| same(w, size.x) && same(h, size.y);
+        if maximized != self.config.maximized
+            || !maximized && !self.config.window.is_some_and(known)
+        {
+            self.config.maximized = maximized;
+            if !maximized {
+                self.config.window = Some(size.into());
+            }
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
     fn drain_instance(&mut self, ctx: &egui::Context) {
         while let Ok(request) = self.instance_rx.try_recv() {
             match request {
@@ -2159,8 +2304,22 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                crate::instance::Request::Open(paths) => {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.open_files(paths);
+                }
             }
         }
+        // Only X11 tells about files dropped onto the window.
+        let dropped = ctx.input(|i| {
+            let files = i.raw.dropped_files.iter();
+            files
+                .map(|f| f.path().to_path_buf())
+                .filter(|path| path.is_absolute())
+                .collect()
+        });
+        self.open_files(dropped);
     }
 
     fn toast_ui(&mut self, ctx: &egui::Context) {
@@ -2302,6 +2461,7 @@ fn debug_capture(app: &mut App, ctx: &egui::Context) {
                         _ => View::Home,
                     }
                 }
+                "stats" => View::Stats,
                 "dj" => View::AutoDj,
                 v if v.starts_with("playlist:") => app.view.clone(),
                 "artists" => View::Artists,
@@ -2465,6 +2625,30 @@ fn facets(albums: &[Album]) -> (Vec<(String, usize)>, Vec<u32>) {
     (genres, decades.into_iter().collect())
 }
 
+/// Covers that stand for a genre, a decade and, under "", the whole library:
+/// each from another artist.
+fn faces(albums: &[Album]) -> HashMap<String, Vec<String>> {
+    const EACH: usize = 4;
+    let mut found: HashMap<String, Vec<&Album>> = HashMap::new();
+    // Not the first ones of the alphabet every time.
+    let step = (albums.len() / 97).max(1);
+    let order = (0..step).flat_map(|start| albums.iter().skip(start).step_by(step));
+    for album in order.filter(|a| a.cover.is_some()) {
+        let genre = album.genre.as_ref().map(|g| g.to_lowercase());
+        let decade = (album.year >= 1900).then(|| format!("{}s", album.decade()));
+        for key in [Some(String::new()), genre, decade].into_iter().flatten() {
+            let list = found.entry(key).or_default();
+            if list.len() < EACH && list.iter().all(|a| a.artist != album.artist) {
+                list.push(album);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(key, list)| (key, list.iter().filter_map(|a| a.cover.clone()).collect()))
+        .collect()
+}
+
 /// The tracks a pick stands for; an album is loaded from its source.
 fn pick_tracks(backend: &dyn crate::source::Backend, pick: Pick) -> Result<Vec<Track>, String> {
     match pick {
@@ -2505,6 +2689,7 @@ impl eframe::App for App {
             self.player.shutdown();
         }
         self.drain_instance(ctx);
+        self.remember_window(ctx);
         self.drain_jobs();
         self.follow_player(ctx);
         self.covers.poll(ctx);

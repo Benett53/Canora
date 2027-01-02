@@ -3,12 +3,13 @@ Type=Application
 Name=Canora
 GenericName=Music Player
 Comment=Play local music and music from Navidrome, Subsonic and Jellyfin servers
-Exec=canora
+Exec=canora %F
 Icon=canora
 Terminal=false
 Categories=AudioVideo;Audio;Player;Music;
 Keywords=music;player;audio;navidrome;subsonic;jellyfin;flac;mp3;
 StartupWMClass=canora
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/mp4;audio/x-m4a;audio/x-m4b;audio/aac;audio/wav;audio/x-wav;audio/vnd.wave;audio/x-aiff;audio/aiff;audio/x-caf;audio/x-matroska;audio/x-mpegurl;audio/mpegurl;
 Actions=PlayPause;Next;Previous;
 
 [Desktop Action PlayPause]

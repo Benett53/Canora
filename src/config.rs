@@ -140,7 +140,12 @@ pub struct Config {
     pub albums_look: Look,
     pub artists_look: Look,
     pub songs_look: Look,
+    /// Size of the window when it was last changed.
+    pub window: Option<[f32; 2]>,
+    pub maximized: bool,
 }
+
+pub const SMALLEST_WINDOW: [f32; 2] = [980.0, 640.0];
 
 impl Default for Config {
     fn default() -> Self {
@@ -171,6 +176,8 @@ impl Default for Config {
             albums_look: Look::Tiles,
             artists_look: Look::Tiles,
             songs_look: Look::List,
+            window: None,
+            maximized: false,
         }
     }
 }
@@ -192,6 +199,12 @@ impl Config {
         }
         config.volume = config.volume.clamp(0.0, 1.0);
         config.crossfade = config.crossfade.min(12);
+        config.window = config.window.filter(|size| {
+            let least = SMALLEST_WINDOW.iter();
+            size.iter()
+                .zip(least)
+                .all(|(s, l)| (*l..=16_384.0).contains(s))
+        });
         for g in &mut config.eq_gains {
             *g = if g.is_finite() {
                 g.clamp(-crate::eq::RANGE, crate::eq::RANGE)

@@ -30,6 +30,54 @@ fn card(ui: &mut Ui, title: &str, detail: &str, body: impl FnOnce(&mut Ui)) {
     ui.add_space(18.0);
 }
 
+/// The keyboard shortcuts, in as many columns as fit.
+fn keys(ui: &mut Ui) {
+    const ROW: f32 = 32.0;
+    let all: [(&[&str], &str); 12] = [
+        (&["Space"], "Play or pause"),
+        (&["←", "→"], "Ten seconds back or ahead"),
+        (&["Ctrl", "←"], "Previous song"),
+        (&["Ctrl", "→"], "Next song"),
+        (&["Ctrl", "↑"], "Louder"),
+        (&["Ctrl", "↓"], "Quieter"),
+        (&["Ctrl", "F"], "Search"),
+        (&["L"], "Lyrics"),
+        (&["Alt", "←"], "Previous page"),
+        (&["Esc"], "Close, or end a selection"),
+        (&["Shift", "Click"], "Select up to this song"),
+        (&["Ctrl", "Q"], "Quit"),
+    ];
+    let width = ui.available_width();
+    let cols = if width > 560.0 { 2 } else { 1 };
+    let rows = all.len().div_ceil(cols);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, ROW * rows as f32), egui::Sense::hover());
+    let cell = width / cols as f32;
+    for (i, (caps, what)) in all.into_iter().enumerate() {
+        let left = rect.left() + cell * (i / rows) as f32;
+        let y = rect.top() + ROW * ((i % rows) as f32 + 0.5);
+        let mut x = left;
+        for cap in caps {
+            let text = ui
+                .painter()
+                .layout_no_wrap(cap.to_string(), theme::mono(11.5), DIM);
+            let size = egui::vec2((text.size().x + 14.0).max(24.0), 22.0);
+            let place = egui::Rect::from_min_size(egui::pos2(x, y - 11.0), size);
+            ui.painter().rect_filled(place, 6, theme::white(18));
+            let at = place.center() - text.size() / 2.0;
+            ui.painter().galley(at, text, DIM);
+            x = place.right() + 5.0;
+        }
+        ui.painter().text(
+            egui::pos2(left + 112.0, y),
+            egui::Align2::LEFT_CENTER,
+            what,
+            theme::sans(13.0),
+            TEXT,
+        );
+    }
+}
+
 fn field(
     ui: &mut Ui,
     label: &str,
@@ -70,7 +118,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     {
         area = area.vertical_scroll_offset(y);
     }
-    area.show(ui, |ui| {
+    let shown = area.show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(760.0));
 
             // Folders.
@@ -274,8 +322,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 );
                 ui.add_space(12.0);
                 let mut even = app.config.even_volume;
-                if ui
-                    .checkbox(&mut even, "Play all songs equally loud")
+                if widgets::switch(ui, &mut even, "Play all songs equally loud", accent)
                     .on_hover_text("Uses ReplayGain where files or the server have it, and measures other local files. From the next song on.")
                     .changed()
                 {
@@ -284,7 +331,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                     app.save_config();
                 }
                 let mut scrobble = app.config.scrobble;
-                if ui.checkbox(&mut scrobble, "Report played tracks to the server (play counts, scrobbling)").changed() {
+                if widgets::switch(ui, &mut scrobble, "Report played tracks to the server (play counts, scrobbling)", accent).changed() {
                     app.config.scrobble = scrobble;
                     actions.push(Action::Player(Command::Scrobble(scrobble)));
                     app.save_config();
@@ -294,7 +341,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             // Suggestions.
             card(ui, "Suggestions", "Home picks music by what you play and skip. All of it stays on this computer.", |ui| {
                 let mut keep = app.config.keep_history;
-                if ui.checkbox(&mut keep, "Remember what I play and skip").changed() {
+                if widgets::switch(ui, &mut keep, "Remember what I play and skip", accent).changed() {
                     app.set_history(keep);
                 }
                 let count = app.history_len();
@@ -306,6 +353,9 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                             .color(DIM),
                     );
                     ui.add_space(8.0);
+                    if count > 0 && widgets::chip(ui, "Statistics", false, accent).clicked() {
+                        actions.push(Action::Navigate(super::View::Stats));
+                    }
                     if count > 0 && widgets::chip(ui, "Clear history", false, accent).clicked() {
                         app.clear_history();
                     }
@@ -371,7 +421,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 );
                 ui.add_space(10.0);
                 let mut calm = app.config.reduce_motion;
-                if ui.checkbox(&mut calm, "Reduce motion").changed() {
+                if widgets::switch(ui, &mut calm, "Reduce motion", accent).changed() {
                     app.set_calm(calm);
                 }
             });
@@ -379,7 +429,7 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             // Updates.
             card(ui, "About", &format!("Canora {}", update::CURRENT_VERSION), |ui| {
                 let mut auto = app.config.check_updates;
-                if ui.checkbox(&mut auto, "Check for updates once a day").changed() {
+                if widgets::switch(ui, &mut auto, "Check for updates once a day", accent).changed() {
                     app.config.check_updates = auto;
                     app.updater.set_automatic(auto);
                     app.save_config();
@@ -435,15 +485,11 @@ pub fn page(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                         ui.label(RichText::new("Installing, Canora restarts…").color(DIM));
                     }
                 }
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Keys: Space play/pause · ← → seek · Ctrl+← → previous/next · Ctrl+F search · L lyrics · Alt+← back. Media keys work through MPRIS.")
-                        .font(theme::sans(12.0))
-                        .color(FAINT),
-                );
             });
-            ui.add_space(30.0);
+            card(ui, "Keys", "Media keys work as well, through MPRIS.", keys);
+            ui.add_space(super::cards::FOOT);
         });
+    super::cards::soften(ui, shown.inner_rect, shown.state.offset.y);
 }
 
 fn expand_home(path: &str) -> std::path::PathBuf {

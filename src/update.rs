@@ -4,10 +4,12 @@
 //! at most once a day (switchable in the settings) and otherwise only when the
 //! user presses the button.
 //!
-//! Nothing is installed unless two checks pass: `SHA256SUMS` must carry a valid
-//! minisign signature from the key compiled into this program, and the
-//! downloaded file must match its line in that list. A checksum on its own only
-//! catches broken downloads; the signature is what stops a replaced release.
+//! Nothing is installed unless three checks pass: `SHA256SUMS` must carry a valid
+//! minisign signature from the key compiled into this program, that signature
+//! must have been made for the announced version, and the downloaded file must
+//! match its line in the list. A checksum on its own only catches broken
+//! downloads; the signature stops a replaced release, and the version in it
+//! stops an old release passed off as a new one.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +26,8 @@ const SUMS: &str = "SHA256SUMS";
 const SIGNATURE: &str = "SHA256SUMS.minisig";
 /// How long a check counts as recent.
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Far more than any release needs.
+const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -206,7 +210,7 @@ fn now() -> u64 {
 }
 
 fn agent() -> ureq::Agent {
-    crate::source::agent()
+    crate::source::agent(true)
 }
 
 fn latest_release() -> Result<Release> {
@@ -232,8 +236,12 @@ fn latest_release() -> Result<Release> {
         .map_err(|e| e.to_string())?;
     let api: ApiRelease = serde_json::from_str(&text).map_err(|e| e.to_string())?;
 
+    let version = api.tag_name.trim_start_matches('v').to_string();
+    if !is_plain_version(&version) {
+        return Err(format!("unexpected version \u{201c}{version}\u{201d}"));
+    }
     Ok(Release {
-        version: api.tag_name.trim_start_matches('v').to_string(),
+        version,
         assets: api
             .assets
             .into_iter()
@@ -243,6 +251,14 @@ fn latest_release() -> Result<Release> {
             })
             .collect(),
     })
+}
+
+/// Three numbers and nothing else. The version becomes part of a path.
+fn is_plain_version(version: &str) -> bool {
+    version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|n| (1..=6).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `1.10.0` is newer than `1.9.3`. Anything that does not parse is not newer.
@@ -282,15 +298,20 @@ fn verified_sums(release: &Release) -> Result<String> {
         .ok_or("the release is not signed")?;
     let sums = fetch_text(&sums_asset.url)?;
     let signature = fetch_text(&sig_asset.url)?;
-    verify_signature(sums.as_bytes(), &signature)?;
+    verify_signature(sums.as_bytes(), &signature, &release.version)?;
     Ok(sums)
 }
 
-fn verify_signature(data: &[u8], signature: &str) -> Result<()> {
+/// The release pipeline signs "Canora v1.2.3" along with the list.
+fn verify_signature(data: &[u8], signature: &str, version: &str) -> Result<()> {
     let key = minisign_verify::PublicKey::from_base64(PUBLIC_KEY).map_err(|e| e.to_string())?;
     let signature = minisign_verify::Signature::decode(signature).map_err(|e| e.to_string())?;
     key.verify(data, &signature, false)
-        .map_err(|_| "the signature of the checksum list is not valid".to_string())
+        .map_err(|_| "the signature of the checksum list is not valid".to_string())?;
+    if signature.trusted_comment() != format!("Canora v{version}") {
+        return Err("the release was signed for another version".into());
+    }
+    Ok(())
 }
 
 /// The expected SHA-256 of `name` in a `sha256sum` style list.
@@ -338,7 +359,7 @@ fn download(url: &str, dest: &Path, progress: &impl Fn(u64, Option<u64>)) -> Res
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
     let mut reader = response.into_body().into_reader();
-    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create_new(dest).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut received = 0u64;
@@ -351,6 +372,9 @@ fn download(url: &str, dest: &Path, progress: &impl Fn(u64, Option<u64>)) -> Res
         hasher.update(&buffer[..n]);
         file.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
         received += n as u64;
+        if received > MAX_DOWNLOAD {
+            return Err("the download is larger than expected".into());
+        }
         if received - reported > 256 * 1024 {
             reported = received;
             progress(received, total);
@@ -434,6 +458,39 @@ fn replace_executable(new: &Path) -> Result<()> {
         .map_err(|e| e.to_string())
 }
 
+const MENU_ENTRY: &str = include_str!("../packaging/linux/canora.desktop");
+
+/// An update replaces the program only. This brings the menu entry the
+/// installer made up to date, so that it offers what the new version can do.
+pub fn refresh_menu_entry() {
+    if let Ok(exe) = current_exe()
+        && let Some(applications) = refresh_menu_entry_of(&exe)
+    {
+        // Missing on some systems; the entry still works, only later.
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg("-q")
+            .arg(applications)
+            .status();
+    }
+}
+
+/// The folder of the menu entry if it was changed.
+fn refresh_menu_entry_of(exe: &Path) -> Option<PathBuf> {
+    let applications = exe.parent()?.parent()?.join("share/applications");
+    let entry = applications.join("canora.desktop");
+    // One made by a package manager or by hand is left alone.
+    let meta = std::fs::symlink_metadata(&entry).ok()?;
+    let installed = applications.parent()?.join("canora/uninstall.sh");
+    if !meta.is_file() || !installed.is_file() {
+        return None;
+    }
+    if std::fs::read_to_string(&entry).ok()? == MENU_ENTRY {
+        return None;
+    }
+    std::fs::write(&entry, MENU_ENTRY).ok()?;
+    Some(applications)
+}
+
 /// Removes the downloaded files an earlier update left in the temp folder.
 fn cleanup_downloads() {
     if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
@@ -466,6 +523,26 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_entry_follows_an_update() {
+        let name = format!("canora-entry-{}", crate::config::random_hex(12));
+        let root = std::env::temp_dir().join(name);
+        let exe = root.join("bin/canora");
+        let entry = root.join("share/applications/canora.desktop");
+        for dir in ["bin", "share/applications", "share/canora"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        assert!(refresh_menu_entry_of(&exe).is_none());
+        std::fs::write(&entry, "[Desktop Entry]\nExec=canora\n").unwrap();
+        // Not from the installer.
+        assert!(refresh_menu_entry_of(&exe).is_none());
+        std::fs::write(root.join("share/canora/uninstall.sh"), "").unwrap();
+        assert!(refresh_menu_entry_of(&exe).is_some());
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), MENU_ENTRY);
+        assert!(refresh_menu_entry_of(&exe).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn compares_versions_numerically() {
         assert!(is_newer("0.10.0", "0.9.9"));
         assert!(is_newer("1.0.0", "0.99.0"));
@@ -489,27 +566,43 @@ mod tests {
         assert_eq!(expected_hash(sums, "other"), None);
     }
 
-    /// Signed with the release key, so this also proves `PUBLIC_KEY` matches it.
-    const SIGNED: &[u8] = b"abc123  canora-linux-x86_64\n";
+    /// From a published release, so this also proves `PUBLIC_KEY` matches.
+    const SIGNED: &[u8] = b"9a604e6f07d4019a72038f93c85afe8b48d3964cb2f16424dbd1207939e7f871  canora-linux-x86_64.tar.gz\n\
+        164604252af3da232d34f249f8cc1bedd7fe9bdabf5503653845039dd0e144d8  canora-linux-x86_64\n";
     const SIGNATURE_OF_SIGNED: &str = "untrusted comment: signature from rsign secret key
-RURCAfIU7Fcq5TzRLyq4KfcvxVfuNEHUpCxlGmc3DIsPJGnrphQFPL5R4abtit/JvMOI76WQtKVN0oqIpo2dBCf7GIzS2hctAgY=
-trusted comment: test
-U/735o1ywQFBfen35h+GwOpYCob69lu5V81QKRmyHBBY+KmKDmr7Bri53otNFDPHS1IlALDFE3svifwnuPkTBQ==
+RURCAfIU7Fcq5bb2GPzT2Zlu9MjN5QPqBe3oZd9VHbxkECpjS7fC/s+XxaXPwqRO4BtAmSMJHE8zGjACtfojSCPyp5SvNzOeTAk=
+trusted comment: Canora v0.6.0
+24Lcsqt97jvLqeC98gO+g2OjiVsY7NTRXRxW3S/D0SKwwtGO4KHcxdzZQFJV7a3p/2yEuVx9KrgPTK45BWPIAA==
 ";
 
     #[test]
     fn accepts_a_release_signature() {
-        assert!(verify_signature(SIGNED, SIGNATURE_OF_SIGNED).is_ok());
+        assert!(verify_signature(SIGNED, SIGNATURE_OF_SIGNED, "0.6.0").is_ok());
+    }
+
+    #[test]
+    fn rejects_an_old_release_under_a_new_version() {
+        let error = verify_signature(SIGNED, SIGNATURE_OF_SIGNED, "9.0.0").unwrap_err();
+        assert!(error.contains("another version"), "{error}");
+    }
+
+    #[test]
+    fn versions_are_three_numbers() {
+        assert!(is_plain_version("0.10.2"));
+        for bad in ["1.2", "1.2.3-rc1", "1.2.3-/../../x", "1..3", "v1.2.3", ""] {
+            assert!(!is_plain_version(bad), "{bad}");
+        }
     }
 
     #[test]
     fn rejects_a_changed_list() {
-        assert!(verify_signature(b"abc124  canora-linux-x86_64\n", SIGNATURE_OF_SIGNED).is_err());
+        let changed = SIGNED.iter().map(|b| b ^ 1).collect::<Vec<u8>>();
+        assert!(verify_signature(&changed, SIGNATURE_OF_SIGNED, "0.6.0").is_err());
     }
 
     #[test]
     fn rejects_a_signature_from_another_key() {
         let foreign = "untrusted comment: x\nRUQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3+ZpzLzK9U4NtGtZ8M5V6mK4Vq8UkXcX4XyF/0QSJ2wE=\ntrusted comment: x\nAAAA\n";
-        assert!(verify_signature(b"data", foreign).is_err());
+        assert!(verify_signature(b"data", foreign, "x").is_err());
     }
 }

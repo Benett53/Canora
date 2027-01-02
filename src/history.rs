@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
-use crate::model::Track;
+use crate::model::{LOCAL_SOURCE, Track};
 
 const HALF_LIFE: f64 = 30.0 * 86_400.0;
 /// Oldest records go first beyond this many.
@@ -98,14 +98,32 @@ impl Record {
 
 type Key = (String, String);
 
+/// What was played from one source on one day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Day {
+    /// Days since 1970, where the user is.
+    pub day: u64,
+    pub source: String,
+    pub plays: u32,
+    /// Length of the songs together.
+    pub seconds: f64,
+}
+
+/// Days kept.
+const MAX_DAYS: u64 = 400;
+
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
     records: Vec<Record>,
+    #[serde(default)]
+    days: Vec<Day>,
 }
 
 pub struct History {
     records: Mutex<HashMap<Key, Record>>,
+    /// Oldest first.
+    days: Mutex<Vec<Day>>,
     writer: mpsc::SyncSender<Option<mpsc::Sender<()>>>,
     path: PathBuf,
     enabled: AtomicBool,
@@ -134,23 +152,30 @@ pub fn local_time() -> (u64, u32) {
     (local / 86_400, (local % 86_400 / 3600) as u32)
 }
 
+/// A file from outside the library says nothing about what is in it.
+fn is_guest(track: &Track) -> bool {
+    track.source == LOCAL_SOURCE && track.album_id.is_empty()
+}
+
 impl History {
     pub fn load(enabled: bool) -> Arc<Self> {
         Self::open(config::state_dir().join("history.json"), enabled)
     }
 
     fn open(path: PathBuf, enabled: bool) -> Arc<Self> {
-        let records = std::fs::read(&path)
+        let (records, days) = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<File>(&b).ok())
-            .map(|f| f.records)
-            .unwrap_or_default()
+            .map(|f| (f.records, f.days))
+            .unwrap_or_default();
+        let records = records
             .into_iter()
             .map(|r| ((r.track.source.clone(), r.track.id.clone()), r))
             .collect();
         let (writer, requests) = mpsc::sync_channel::<Option<mpsc::Sender<()>>>(1);
         let history = Arc::new(Self {
             records: Mutex::new(records),
+            days: Mutex::new(days),
             writer,
             path,
             enabled: AtomicBool::new(enabled),
@@ -193,6 +218,7 @@ impl History {
     }
 
     pub fn played(self: &Arc<Self>, track: &Track) {
+        self.count(track, local_time().0);
         self.note(track, Record::play);
     }
 
@@ -200,8 +226,39 @@ impl History {
         self.note(track, Record::skip);
     }
 
+    /// Adds a play to its day. The next [`Self::note`] saves it.
+    fn count(&self, track: &Track, today: u64) {
+        if !self.enabled.load(Ordering::Relaxed) || is_guest(track) {
+            return;
+        }
+        let Ok(mut days) = self.days.lock() else {
+            return;
+        };
+        let known = days
+            .iter_mut()
+            .rev()
+            .find(|d| d.day == today && d.source == track.source);
+        let seconds = track.duration.max(0.0);
+        if let Some(day) = known {
+            day.plays += 1;
+            day.seconds += seconds;
+            return;
+        }
+        days.retain(|d| d.day + MAX_DAYS > today);
+        days.push(Day {
+            day: today,
+            source: track.source.clone(),
+            plays: 1,
+            seconds,
+        });
+    }
+
+    pub fn days(&self) -> Vec<Day> {
+        self.days.lock().map(|d| d.clone()).unwrap_or_default()
+    }
+
     fn note(self: &Arc<Self>, track: &Track, what: fn(&mut Record, u64)) {
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed) || is_guest(track) {
             return;
         }
         if let Ok(mut records) = self.records.lock() {
@@ -229,6 +286,7 @@ impl History {
         if let Ok(bytes) = serde_json::to_vec(&File {
             version: 1,
             records,
+            days: self.days(),
         }) {
             let _ = config::write_private(&self.path, &bytes);
         }
@@ -254,6 +312,9 @@ impl History {
         if let Ok(mut records) = self.records.lock() {
             records.clear();
         }
+        if let Ok(mut days) = self.days.lock() {
+            days.clear();
+        }
         self.version.fetch_add(1, Ordering::Relaxed);
         self.flush();
     }
@@ -267,6 +328,8 @@ mod tests {
         Track {
             id: id.into(),
             source: "local".into(),
+            album_id: "album".into(),
+            duration: 60.0,
             ..Default::default()
         }
     }
@@ -291,6 +354,30 @@ mod tests {
         assert_eq!(r.chill(10), 1.0);
         r.play(10);
         assert_eq!(r.chill(10), 0.5);
+    }
+
+    #[test]
+    fn plays_are_counted_by_day() {
+        let dir = std::env::temp_dir().join(format!("canora-test-{}", config::random_hex(12)));
+        let path = dir.join("history.json");
+        let history = History::open(path.clone(), true);
+        for day in [100, 100, 101] {
+            history.count(&track("a"), day);
+        }
+        history.count(&Track::default(), 101);
+        history.count(&track("a"), 100 + MAX_DAYS);
+        let guest = Track {
+            album_id: String::new(),
+            ..track("b")
+        };
+        history.count(&guest, 101);
+        history.note(&guest, Record::play);
+        assert_eq!(history.len(), 0);
+        history.flush();
+        let days = History::open(path, true).days();
+        let seen: Vec<(u64, u32, f64)> = days.iter().map(|d| (d.day, d.plays, d.seconds)).collect();
+        assert_eq!(seen, [(101, 1, 60.0), (101, 1, 0.0), (500, 1, 60.0)]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -466,12 +466,14 @@ pub fn artists_of(albums: &[Album]) -> Vec<Artist> {
             entry.cover = album.cover.clone();
         }
     }
-    map.into_values().collect()
+    let mut artists: Vec<Artist> = map.into_values().collect();
+    artists.sort_by_cached_key(|a| sort_key(&a.name));
+    artists
 }
 
-/// Sort key that ignores a leading "The " and case.
+/// Sort key that ignores a leading "The ", case and accents.
 pub fn sort_key(text: &str) -> String {
-    let lower = text.trim().to_lowercase();
+    let lower = fold(text.trim());
     lower
         .strip_prefix("the ")
         .map(str::to_string)

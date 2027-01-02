@@ -16,6 +16,10 @@ use crate::model::{Album, LOCAL_SOURCE, Liked, Track};
 use crate::player::Command;
 use crate::smart::Smart;
 use crate::source::Favourite;
+use crate::stats::{self, Stats};
+
+/// Statistics, and the history version, day, order and source they show.
+pub(super) type ShownStats = ((u64, u64, bool, String), Arc<Stats>);
 
 /// A Home page as kept for the rest of the day.
 #[derive(Default, Serialize, Deserialize)]
@@ -386,6 +390,28 @@ impl App {
             repeat: repeat.clone(),
         });
         (recent, repeat)
+    }
+
+    /// The listening statistics of the current source.
+    pub fn stats(&mut self) -> Arc<Stats> {
+        let source = self.current_source().id.clone();
+        let (today, _) = history::local_time();
+        let key = (self.history.version(), today, self.stats_lately, source);
+        if let Some((known, stats)) = &self.stats
+            && *known == key
+        {
+            return stats.clone();
+        }
+        let stats = Arc::new(stats::collect(
+            &self.history.records(),
+            &self.history.days(),
+            &key.3,
+            history::now(),
+            today,
+            self.stats_lately,
+        ));
+        self.stats = Some((key, stats.clone()));
+        stats
     }
 
     /// The personal mix, in a new order and without what just played.

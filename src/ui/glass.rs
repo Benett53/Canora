@@ -26,7 +26,53 @@ pub struct Room {
     pub layers: Vec<(TextureId, f32)>,
     /// Brightness of the pictures, 0 to 255.
     pub strength: f32,
+    /// What lies over the pictures, at the top and at the bottom.
+    pub shade: (Color32, Color32),
     pub accent: Color32,
+}
+
+impl Room {
+    /// Where the pictures show at this point of the screen.
+    fn seen(&self, p: Pos2) -> Pos2 {
+        let at = (p - self.screen.min) / self.screen.size().max(Vec2::splat(1.0));
+        pos2(
+            egui::lerp(self.uv.x_range(), at.x),
+            egui::lerp(self.uv.y_range(), at.y),
+        )
+    }
+}
+
+/// Lets whatever was drawn in `rect` dissolve into the room. `cover` says how
+/// much of it is hidden, from the top of the rectangle (0) to the bottom (1).
+pub fn dissolve(ui: &Ui, rect: Rect, cover: impl Fn(f32) -> f32) {
+    let Some(room) = ui.data(|d| d.get_temp::<Room>(room_id())) else {
+        return;
+    };
+    let hidden = |p: Pos2| cover((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+    let shade = |p: Pos2| {
+        let t = (p.y - room.screen.top()) / room.screen.height().max(1.0);
+        theme::mix(room.shade.0, room.shade.1, t)
+    };
+    let surface = Surface::new(rect, 0.0);
+    let pictures: f32 = room.layers.iter().map(|(_, alpha)| alpha).sum();
+    let bare = (1.0 - pictures).max(0.0);
+    ui.painter().add(surface.mesh(TextureId::default(), |p| {
+        let over = shade(p);
+        let through = 1.0 - f32::from(over.a()) / 255.0;
+        let sum = add(theme::BASE.gamma_multiply(bare * through), over);
+        let [r, g, b, _] = sum.to_array();
+        let solid = Color32::from_rgb(r, g, b);
+        (WHITE_UV, solid.gamma_multiply(hidden(p)))
+    }));
+    for (texture, alpha) in &room.layers {
+        ui.painter().add(surface.mesh(*texture, |p| {
+            let through = 1.0 - f32::from(shade(p).a()) / 255.0;
+            let light = (room.strength * through * alpha * hidden(p)).round() as u8;
+            // Without alpha it is added to what is there.
+            let color = Color32::from_rgba_premultiplied(light, light, light, 0);
+            (room.seen(p), color)
+        }));
+    }
 }
 
 fn room_id() -> Id {
@@ -48,6 +94,13 @@ pub struct Tone {
     /// The one large pane of a page: shows the room and keeps its rim.
     pub clear: bool,
 }
+
+/// The pane that holds the player.
+pub const BAR: Tone = Tone {
+    hover: 0.0,
+    tint: 0.15,
+    clear: true,
+};
 
 pub fn pane(ui: &Ui, rect: Rect, radius: f32, tone: Tone) {
     if !ui.is_rect_visible(rect) {
@@ -82,13 +135,7 @@ pub fn pane(ui: &Ui, rect: Rect, radius: f32, tone: Tone) {
             let gray = Color32::from_gray(light).gamma_multiply(*alpha);
             painter.add(surface.mesh(*texture, |p| {
                 let seen = rect.center() + (p - rect.center()) * 0.8;
-                let x = (seen.x - room.screen.left()) / room.screen.width().max(1.0);
-                let y = (seen.y - room.screen.top()) / room.screen.height().max(1.0);
-                let uv = pos2(
-                    egui::lerp(room.uv.x_range(), x),
-                    egui::lerp(room.uv.y_range(), y),
-                );
-                (uv, gray)
+                (room.seen(seen), gray)
             }));
         }
     }
@@ -156,16 +203,19 @@ impl Surface {
             let a = FRAC_PI_2 * k as f32 / ARC as f32;
             (radius * (1.0 - a.cos()), radius * (1.0 - a.sin()))
         };
-        for k in 0..=ARC {
+        let arc = if radius > 0.0 { ARC } else { 0 };
+        for k in 0..=arc {
             let (down, inset) = corner(k);
             rows.push((rect.top() + down, inset));
         }
         let middle = rect.height() - 2.0 * radius;
-        let steps = (middle / STEP).ceil().max(1.0) as usize;
+        // Without corners the height is short; a fade still needs its steps.
+        let step = if radius > 0.0 { STEP } else { 6.0 };
+        let steps = (middle / step).ceil().max(1.0) as usize;
         for k in 1..steps {
             rows.push((rect.top() + radius + middle * k as f32 / steps as f32, 0.0));
         }
-        for k in (0..=ARC).rev() {
+        for k in (0..=arc).rev() {
             let (up, inset) = corner(k);
             rows.push((rect.bottom() - up, inset));
         }

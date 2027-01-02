@@ -187,7 +187,7 @@ impl Subsonic {
             base: base.trim_end_matches('/').to_string(),
             username: username.to_string(),
             password: password.to_string(),
-            agent: source::agent(),
+            agent: source::agent(base.starts_with("https://")),
         }
     }
 
@@ -411,7 +411,8 @@ impl Backend for Subsonic {
     }
 
     fn open(&self, track: &Track, quality: StreamQuality) -> Result<MediaInput> {
-        let bitrate = quality.bitrate().map(|b| b.to_string());
+        let bitrate =
+            source::served_bitrate(track.format.as_deref(), quality).map(|b| b.to_string());
         let url = match &bitrate {
             Some(rate) => self.url(
                 "stream",

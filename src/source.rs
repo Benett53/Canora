@@ -110,6 +110,19 @@ impl Registry {
     }
 }
 
+/// The bit rate to ask a server for, `None` for the file as it is. Formats
+/// whose structure can only be checked as a whole are always converted:
+/// playback would have to wait for the entire download.
+pub fn served_bitrate(format: Option<&str>, quality: StreamQuality) -> Option<u32> {
+    quality.bitrate().or_else(|| {
+        let format = format?.to_ascii_lowercase();
+        ["mka", "mkv", "webm", "matroska", "caf"]
+            .iter()
+            .any(|f| format.split(',').any(|x| x.trim() == *f))
+            .then_some(320)
+    })
+}
+
 // --- HTTP --------------------------------------------------------------------
 
 /// JSON answers larger than this are refused. Big enough for libraries with
@@ -120,9 +133,12 @@ const IMAGE_LIMIT: u64 = 24 * 1024 * 1024;
 /// Streams are held in memory; nothing playable is larger.
 const STREAM_LIMIT: u64 = 1024 * 1024 * 1024;
 
-pub fn agent() -> ureq::Agent {
+/// With `secure` every request and redirect has to use HTTPS, so a server that
+/// was set up with it cannot be talked down to plain HTTP.
+pub fn agent(secure: bool) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig};
     ureq::Agent::config_builder()
+        .https_only(secure)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_secs(60)))
@@ -217,7 +233,14 @@ pub fn normalise_url(input: &str) -> Result<String> {
         return Err("enter the server address".into());
     }
     if !url.contains("://") {
-        url = format!("http://{url}");
+        // Encrypted unless the address is in the local network, where servers
+        // rarely have a certificate.
+        let plain = format!("http://{url}");
+        url = if is_plain_remote(&plain) {
+            format!("https://{url}")
+        } else {
+            plain
+        };
     }
     let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
     if scheme != "http" && scheme != "https" {
@@ -237,6 +260,13 @@ pub fn is_plain_remote(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
+    if let Some(v6) = rest.strip_prefix('[') {
+        let address = v6.split([']', '%']).next().unwrap_or("");
+        return match address.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()),
+            Err(_) => true,
+        };
+    }
     let host = rest.split(['/', ':']).next().unwrap_or("");
     let local = host == "localhost"
         || host.ends_with(".local")
@@ -294,7 +324,8 @@ impl StreamReader {
         let len = response.body().content_length();
         let shared: SharedBuffer = Arc::new((
             Mutex::new(Buffer {
-                data: Vec::with_capacity(len.unwrap_or(8 << 20).min(STREAM_LIMIT) as usize),
+                // A length is only a promise; do not reserve whatever it says.
+                data: Vec::with_capacity(len.unwrap_or(8 << 20).min(64 << 20) as usize),
                 done: false,
                 error: None,
                 cancelled: false,
@@ -438,7 +469,12 @@ mod tests {
     fn urls_are_checked() {
         assert_eq!(
             normalise_url("music.example.org/").unwrap(),
-            "http://music.example.org"
+            "https://music.example.org"
+        );
+        assert_eq!(normalise_url("nas:4533").unwrap(), "http://nas:4533");
+        assert_eq!(
+            normalise_url("192.168.1.4:8096").unwrap(),
+            "http://192.168.1.4:8096"
         );
         assert_eq!(
             normalise_url(" https://x.org/navidrome/ ").unwrap(),
@@ -459,6 +495,9 @@ mod tests {
         assert!(!is_plain_remote("http://nas.local:4533"));
         assert!(is_plain_remote("http://music.example.org"));
         assert!(is_plain_remote("http://8.8.8.8"));
+        assert!(!is_plain_remote("http://[::1]:4533"));
+        assert!(!is_plain_remote("http://[fd00::4]:4533"));
+        assert!(is_plain_remote("http://[2001:db8::1]:4533"));
     }
 
     #[test]

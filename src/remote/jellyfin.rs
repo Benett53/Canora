@@ -161,7 +161,7 @@ pub fn login(
     device_id: &str,
 ) -> Result<(String, String)> {
     let body = serde_json::json!({ "Username": username, "Pw": password }).to_string();
-    let response = source::agent()
+    let response = source::agent(base.starts_with("https://"))
         .post(&format!("{base}/Users/AuthenticateByName"))
         .header("Authorization", &auth_header(device_id, None))
         .header("Content-Type", "application/json")
@@ -210,7 +210,7 @@ impl Jellyfin {
             user_id: user_id.to_string(),
             token: token.to_string(),
             device_id: device_id.to_string(),
-            agent: source::agent(),
+            agent: source::agent(base.starts_with("https://")),
         }
     }
 
@@ -423,7 +423,7 @@ impl Backend for Jellyfin {
 
     fn open(&self, track: &Track, quality: StreamQuality) -> Result<MediaInput> {
         let id = encode(&track.id);
-        let (path, hint) = match quality.bitrate() {
+        let (path, hint) = match source::served_bitrate(track.format.as_deref(), quality) {
             Some(rate) => (
                 format!(
                     "/Audio/{id}/stream.mp3?audioCodec=mp3&audioBitRate={}&deviceId={}",

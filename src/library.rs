@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 use lofty::config::ParseOptions;
@@ -27,6 +27,8 @@ const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "m4a", "m4b", "mp4", "aac", "wav", "aif", "aiff", "caf", "mka",
     "alac",
 ];
+/// Files taken from one opening of a folder or playlist.
+const MAX_OPENED: usize = 5_000;
 /// Version 2 added genre, audio properties and MusicBrainz ids; version 3
 /// reads years and genre lists that version 2 missed.
 const INDEX_VERSION: u32 = 3;
@@ -56,6 +58,39 @@ struct Entry {
     channels: u32,
     #[serde(default)]
     mbid: Option<String>,
+}
+
+impl Entry {
+    /// The track as the file describes it, without album page and cover.
+    fn track(&self) -> Track {
+        Track {
+            id: self.path.to_string_lossy().into_owned(),
+            source: LOCAL_SOURCE.into(),
+            title: self.title.clone(),
+            artist: if self.artist.is_empty() {
+                "Unknown artist".into()
+            } else {
+                self.artist.clone()
+            },
+            album: self.album.clone(),
+            track_no: self.track_no,
+            disc_no: self.disc_no,
+            duration: self.duration,
+            year: self.year,
+            format: self
+                .path
+                .extension()
+                .map(|x| x.to_string_lossy().to_lowercase()),
+            genre: self.genre.clone(),
+            bitrate: self.bitrate,
+            sample_rate: self.sample_rate,
+            bit_depth: self.bit_depth,
+            channels: self.channels,
+            mbid: self.mbid.clone(),
+            added: self.mtime,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,34 +150,10 @@ impl Contents {
         let e = self.entries.get(i)?;
         let album = self.albums.get(*self.album_of.get(i)? as usize)?;
         Some(Track {
-            id: e.path.to_string_lossy().into_owned(),
-            source: LOCAL_SOURCE.into(),
-            title: e.title.clone(),
-            artist: if e.artist.is_empty() {
-                "Unknown artist".into()
-            } else {
-                e.artist.clone()
-            },
-            album: e.album.clone(),
             album_id: album.id.clone(),
-            track_no: e.track_no,
-            disc_no: e.disc_no,
-            duration: e.duration,
-            year: e.year,
             // The cover is looked up lazily from the album's first file.
             cover: album.cover.clone(),
-            format: e
-                .path
-                .extension()
-                .map(|x| x.to_string_lossy().to_lowercase()),
-            genre: e.genre.clone(),
-            bitrate: e.bitrate,
-            sample_rate: e.sample_rate,
-            bit_depth: e.bit_depth,
-            channels: e.channels,
-            mbid: e.mbid.clone(),
-            added: e.mtime,
-            ..Default::default()
+            ..e.track()
         })
     }
 
@@ -224,6 +235,24 @@ fn index_path() -> PathBuf {
     config::cache_dir().join("library.json")
 }
 
+fn cached_entries() -> Vec<Entry> {
+    let Some(file) = std::fs::read(index_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<IndexFile>(&b).ok())
+        .filter(|f| f.version <= INDEX_VERSION)
+    else {
+        return Vec::new();
+    };
+    let mut entries = file.entries;
+    if file.version < INDEX_VERSION {
+        // Shown right away, read again by the next scan.
+        for e in &mut entries {
+            e.mtime = 0;
+        }
+    }
+    entries
+}
+
 /// Hand memory freed after a scan back to the system. glibc keeps it
 /// otherwise, and the process looks larger than it is.
 pub fn release_memory() {
@@ -256,28 +285,92 @@ impl LocalLibrary {
         }
     }
 
-    /// The library as cached by the last scan.
-    pub fn from_cache() -> Self {
-        let entries = std::fs::read(index_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<IndexFile>(&b).ok())
-            .filter(|f| f.version <= INDEX_VERSION)
-            .map(|f| {
-                let outdated = f.version < INDEX_VERSION;
-                let mut entries = f.entries;
-                if outdated {
-                    // Shown right away, read again by the next scan.
-                    for e in &mut entries {
-                        e.mtime = 0;
-                    }
-                }
-                entries
-            })
-            .unwrap_or_default();
-        let library = Self::default();
-        library.replace(entries);
-        release_memory();
+    /// The library as cached by the last scan. It is read in the background;
+    /// until that is done everything that asks for its contents waits.
+    pub fn from_cache() -> Arc<Self> {
+        let library = Arc::new(Self::default());
+        let (held, ready) = std::sync::mpsc::channel();
+        let worker = library.clone();
+        let _ = std::thread::Builder::new()
+            .name("canora-index".into())
+            .spawn(move || {
+                let Ok(mut contents) = worker.contents.write() else {
+                    return;
+                };
+                let _ = held.send(());
+                let read = crate::decode::guarded(|| Ok(build(cached_entries())));
+                *contents = read.unwrap_or_default();
+                drop(contents);
+                release_memory();
+            });
+        // Only until the thread has the lock.
+        let _ = ready.recv();
         library
+    }
+
+    /// Whether the player may touch this file: one of the library, or music
+    /// from elsewhere that was opened by hand or is part of a playlist.
+    /// Devices, pipes and other kinds of files stay closed.
+    fn may_read(&self, path: &Path) -> bool {
+        let known = self.contents.read().is_ok_and(|c| c.knows(path));
+        known || (is_audio(path) && path.metadata().is_ok_and(|m| m.is_file()))
+    }
+
+    /// The music behind files, folders and playlists someone opened, in
+    /// order, and how many of them cannot be played.
+    pub fn open_files(&self, paths: &[PathBuf]) -> (Vec<Track>, usize) {
+        let mut files = Vec::new();
+        let mut refused = 0;
+        for path in paths {
+            if path.is_dir() {
+                let mut inside = Vec::new();
+                walk(path, &mut inside, &mut HashSet::new(), 0);
+                inside.sort();
+                files.append(&mut inside);
+            } else if m3u::is_playlist(path) {
+                let base = path.parent().unwrap_or(Path::new("/"));
+                let small = path
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() < 4 << 20);
+                match small.then(|| std::fs::read(path)) {
+                    Some(Ok(bytes)) => files.extend(
+                        m3u::parse(&String::from_utf8_lossy(&bytes), base)
+                            .into_iter()
+                            .map(|item| item.path),
+                    ),
+                    _ => refused += 1,
+                }
+            } else {
+                files.push(path.clone());
+            }
+        }
+        files.truncate(MAX_OPENED);
+        let mut tracks = Vec::with_capacity(files.len());
+        for path in files {
+            let known = self.contents.read().ok().and_then(|contents| {
+                let path = path.as_path();
+                let there = contents.position(path).or_else(|| {
+                    // The library may list it below the real folder.
+                    contents.position(&path.canonicalize().ok()?)
+                });
+                contents.track(there?)
+            });
+            if known.is_some() {
+                tracks.extend(known);
+            } else if self.may_read(&path)
+                && path.to_str().is_some()
+                && let Some(entry) = entry_for(&path, None)
+            {
+                let cover = Some(path.to_string_lossy().into_owned());
+                tracks.push(Track {
+                    cover,
+                    ..entry.track()
+                });
+            } else {
+                refused += 1;
+            }
+        }
+        (tracks, refused)
     }
 
     fn replace(&self, entries: Vec<Entry>) {
@@ -421,10 +514,13 @@ fn entry_for(path: &Path, previous: Option<&Entry>) -> Option<Entry> {
     {
         return Some(prev.clone());
     }
-    Some(read_tags(path, mtime, size))
+    // A file the tag reader cannot cope with is listed by its name.
+    let tags = crate::decode::guarded(|| Ok(read_tags(path, mtime, size)));
+    Some(tags.unwrap_or_else(|_| bare_entry(path, mtime, size)))
 }
 
-fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
+/// What the path alone says about a file.
+fn bare_entry(path: &Path, mtime: u64, size: u64) -> Entry {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -434,7 +530,7 @@ fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut entry = Entry {
+    Entry {
         path: path.to_path_buf(),
         mtime,
         size,
@@ -452,8 +548,11 @@ fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
         bit_depth: 0,
         channels: 0,
         mbid: None,
-    };
+    }
+}
 
+fn read_tags(path: &Path, mtime: u64, size: u64) -> Entry {
+    let mut entry = bare_entry(path, mtime, size);
     let file = Probe::open(path)
         .map(|p| p.options(ParseOptions::new().read_cover_art(false)))
         .and_then(|p| p.guess_file_type().map_err(Into::into))
@@ -747,12 +846,7 @@ impl Backend for LocalLibrary {
 
     fn lyrics(&self, track: &Track) -> Result<Option<Lyrics>> {
         let path = PathBuf::from(&track.id);
-        let known = self
-            .contents
-            .read()
-            .map(|c| c.knows(&path))
-            .unwrap_or(false);
-        if !known {
+        if !self.may_read(&path) {
             return Ok(None);
         }
         // A .lrc file next to the track wins over lyrics in the tags.
@@ -783,13 +877,7 @@ impl Backend for LocalLibrary {
 
     fn cover(&self, cover: &str, _size: u32) -> Result<Vec<u8>> {
         let path = PathBuf::from(cover);
-        // Only files that are part of the library are opened.
-        let known = self
-            .contents
-            .read()
-            .map(|c| c.knows(&path))
-            .unwrap_or(false);
-        if !known {
+        if !self.may_read(&path) {
             return Err("not in the library".into());
         }
         if let Some(bytes) = embedded_picture(&path) {
@@ -805,13 +893,8 @@ impl Backend for LocalLibrary {
 
     fn open(&self, track: &Track, _quality: StreamQuality) -> Result<MediaInput> {
         let path = PathBuf::from(&track.id);
-        let known = self
-            .contents
-            .read()
-            .map(|c| c.knows(&path))
-            .unwrap_or(false);
-        if !known {
-            return Err("the file is no longer in the library".into());
+        if !self.may_read(&path) {
+            return Err("the file is not there any more".into());
         }
         let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
         let len = file.metadata().map(|m| m.len()).ok();
@@ -1151,6 +1234,44 @@ mod tests {
         assert_eq!(tidy_genre("(17)"), "(17)");
         assert_eq!(tidy_genre("Music, Hip-Hop, Rap"), "Hip-Hop");
         assert_eq!(tidy_genre("Music"), "Music");
+    }
+
+    #[test]
+    fn opens_files_folders_and_playlists() {
+        let dir = std::env::temp_dir().join(format!("canora-open-{}", config::random_hex(12)));
+        let sub = dir.join("album");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["b.mp3", "a.flac", "cover.jpg"] {
+            std::fs::write(sub.join(name), b"not audio").unwrap();
+        }
+        let list = dir.join("list.m3u");
+        std::fs::write(
+            &list,
+            "album/b.mp3\nhttps://example.org/x.mp3\nalbum/gone.mp3\n",
+        )
+        .unwrap();
+        let known = sub.join("a.flac");
+        let library = LocalLibrary::default();
+        library.replace(vec![entry(known.to_str().unwrap(), "A", "B", None, 1)]);
+
+        let (tracks, refused) =
+            library.open_files(&[sub.clone(), list, sub.join("cover.jpg"), dir.join("no.ogg")]);
+        let names: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(names, ["t1", "b", "b"]);
+        // The missing song of the playlist, the picture and the missing file.
+        assert_eq!(refused, 3);
+        assert!(!tracks[0].album_id.is_empty());
+        assert!(tracks[1].album_id.is_empty());
+        assert!(library.open(&tracks[1], StreamQuality::Original).is_ok());
+        // Only music files are read, and only real ones.
+        for path in ["/dev/zero", "/etc/hostname", dir.to_str().unwrap()] {
+            let track = Track {
+                id: path.into(),
+                ..Default::default()
+            };
+            assert!(library.open(&track, StreamQuality::Original).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -15,8 +15,8 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | ![Lyrics](docs/lyrics.png) | ![Equalizer](docs/equalizer.png) |
 | **Playlist** | **Auto DJ** |
 | ![Playlist](docs/playlist.png) | ![Auto DJ](docs/auto-dj.png) |
-| **Automatic playlist** | |
-| ![Automatic playlist](docs/automatic-playlist.png) | |
+| **Automatic playlist** | **Statistics** |
+| ![Automatic playlist](docs/automatic-playlist.png) | ![Statistics](docs/statistics.png) |
 
 ## Features
 
@@ -36,12 +36,14 @@ Music player for Linux. Plays local files and music from Navidrome and other Sub
 | Auto DJ | Fills the queue from the whole library, a genre, a decade, an artist or a track; no repeats, artists spread out |
 | Views | Songs, albums and artists as tiles, small tiles or a list |
 | Search | Typo-tolerant, ignores accents; artists with profile, albums and songs; filter by genre and decade, browse by genre |
+| Statistics | Songs played, listening time, the last 30 days, top artists, songs, albums and genres; computed locally |
+| Files | Opens audio files, folders and `.m3u` playlists from the file manager or the command line, also from outside the library |
 | Details | Format, bit depth, sample rate, bitrate, genre, MusicBrainz recording id |
-| Desktop | MPRIS (media keys, Plasma widgets), single instance, `--toggle` / `--next` / `--previous` |
-| Library | Parallel, incremental scan; covers from tags or folder images, cached on disk |
+| Desktop | MPRIS (media keys, Plasma widgets), single instance, `canora <file>...`, `--toggle` / `--next` / `--previous` |
+| Library | Parallel, incremental scan; initials to jump through long lists; covers from tags or folder images, cached on disk |
 | Servers | Play counts / scrobbling, track search on the server |
 
-The window takes its background and accent colour from the cover of the playing track; a fixed accent colour can be chosen instead. Transitions are animated and can be reduced in the settings.
+The window takes its background and accent colour from the cover of the opened album, artist or playlist, otherwise of the playing track; a fixed accent colour can be chosen instead. Transitions are animated and can be reduced in the settings.
 
 ## Suggestions
 
@@ -52,7 +54,7 @@ Suggestions come only from the music in the library and are computed on the comp
 - which artists work together, taken from "feat." and shared credits,
 - genres, and play counts kept by the server.
 
-The history is stored in `~/.local/state/canora/history.json`. It can be cleared or turned off in the settings.
+The history, which the statistics use as well, is stored in `~/.local/state/canora/history.json`. It can be cleared or turned off in the settings.
 
 ## Install
 
@@ -74,13 +76,13 @@ Requires glibc 2.35 or newer, Vulkan or OpenGL, and PipeWire or PulseAudio (thro
 
 - Server logins are stored in the Secret Service (KWallet, GNOME Keyring, KeePassXC); without one, in a file only the user can read.
 - Subsonic: salted token authentication, the password is never sent. Jellyfin: only the access token is kept, sent in a header, never in a URL.
-- TLS through rustls with the system trust store; invalid certificates are rejected. A warning is shown for unencrypted addresses outside the local network.
-- Response sizes and image dimensions are limited. Local covers and files are only read when they are part of the scanned library.
-- Updates are verified with a minisign signature before installing.
+- TLS through rustls with the system trust store; invalid certificates are rejected, and a server added with `https` is never contacted without it. A warning is shown for unencrypted addresses outside the local network.
+- Response sizes and image dimensions are limited. Local files are only read if they are regular audio files; their structure is checked before decoding, and a decoder error does not end the program.
+- Updates are verified with a minisign signature that has to name the offered version.
 
 ## Keys
 
-Space play/pause · ← → seek 10 s · Ctrl+← → previous/next · Ctrl+F search · L lyrics · Ctrl/Shift+click select · Alt+← back · Esc close
+Space play/pause · ← → seek 10 s · Ctrl+← → previous/next · Ctrl+↑ ↓ volume · Ctrl+F search · L lyrics · Ctrl/Shift+click select · Alt+← back · Esc close · Ctrl+Q quit
 
 ## Build
 

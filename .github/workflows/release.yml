@@ -3,18 +3,22 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Built on the oldest supported Ubuntu so the binary runs on any glibc
   # from 2.35 on, which covers every current desktop distribution.
-  release:
+  #
+  # This job compiles all dependencies, so it gets neither the signing key
+  # nor the right to change the repository.
+  build:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust and build dependencies
         run: |
@@ -22,15 +26,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev libasound2-dev
 
-      - name: Version from the tag
-        id: version
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || version=0.0.0
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Version matches the tag
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Package
         run: |
@@ -42,26 +42,56 @@ jobs:
           cp target/release/canora canora-linux-x86_64
           ls -la canora-linux-x86_64.tar.gz canora-linux-x86_64
 
-      # Checksums and their signature are what the in-app updater trusts.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release
+          path: |
+            canora-linux-x86_64.tar.gz
+            canora-linux-x86_64
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+
+      - name: Build the signing tool
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --locked --quiet --release --manifest-path tools/sign/Cargo.toml
+
+      # The in-app updater trusts this list, its signature and the version
+      # that is signed with it.
       - name: Checksums and signature
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           sha256sum canora-linux-x86_64.tar.gz canora-linux-x86_64 > SHA256SUMS
           cat SHA256SUMS
-          cargo run --quiet --release --manifest-path tools/sign/Cargo.toml -- sign SHA256SUMS "Canora ${GITHUB_REF_NAME}" > SHA256SUMS.minisig
+          tools/sign/target/release/canora-sign sign SHA256SUMS "Canora ${GITHUB_REF_NAME}" > SHA256SUMS.minisig
+          cat SHA256SUMS.minisig
 
       # Only this version's section, so the notes do not repeat the history.
       - name: Release notes for this version
         run: |
-          awk -v v="${{ steps.version.outputs.version }}" '
+          awk -v v="${GITHUB_REF_NAME#v}" '
             /^## / { if (found) exit; if (index($0, "## " v) == 1) { found = 1; next } }
             found { print }
           ' CHANGELOG.md > notes.md
           cat notes.md
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             canora-linux-x86_64.tar.gz
